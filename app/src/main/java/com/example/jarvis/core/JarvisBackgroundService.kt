@@ -1,0 +1,441 @@
+package com.example.jarvis.core
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import com.example.MainActivity
+import com.example.R
+import com.example.jarvis.data.JarvisAiDecision
+import com.example.jarvis.data.JarvisStorage
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import java.util.Locale
+import java.util.UUID
+
+class JarvisBackgroundService : Service() {
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private lateinit var storage: JarvisStorage
+    private lateinit var deviceTools: DeviceTools
+    private val aiEngine = JarvisAiEngine()
+
+    private var recognizer: SpeechRecognizer? = null
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+    private var isSpeaking = false
+    private var isStopping = false
+    private var awaitFollowUpCommand = false
+
+    private val restartRunnable = Runnable {
+        if (!isStopping && !isSpeaking) {
+            startListeningCycle()
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        storage = JarvisStorage(this)
+        deviceTools = DeviceTools(this)
+        createChannel()
+        initTts()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopSelfCleanly()
+            return START_NOT_STICKY
+        }
+
+        if (!deviceTools.hasRecordAudioPermission()) {
+            Log.w(TAG, "Cannot start background listening without RECORD_AUDIO permission.")
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val notification = buildNotification("Listening for \"Hey Jarvis\"…")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                } else {
+                    0
+                },
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+
+        isStopping = false
+        JarvisRuntimeBridge.setBackgroundServiceRunning(true, "Background standby · \"Hey Jarvis\"")
+        scheduleRestart(250L)
+        return START_STICKY
+    }
+
+    private fun createChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val ch = NotificationChannel(
+                BG_CHANNEL_ID,
+                getString(R.string.bg_channel_name),
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = getString(R.string.bg_channel_desc)
+                setShowBadge(false)
+            }
+            (getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)
+                ?.createNotificationChannel(ch)
+        }
+    }
+
+    private fun buildNotification(statusText: String): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, JarvisBackgroundService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        return NotificationCompat.Builder(this, BG_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setContentTitle("J.A.R.V.I.S. Active")
+            .setContentText(statusText)
+            .setOngoing(true)
+            .setContentIntent(openIntent)
+            .addAction(0, "Stop", stopIntent)
+            .build()
+    }
+
+    private fun updateNotification(statusText: String) {
+        (getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)
+            ?.notify(NOTIFICATION_ID, buildNotification(statusText))
+        JarvisRuntimeBridge.updateBackgroundStatus(statusText)
+    }
+
+    private fun initTts() {
+        tts = TextToSpeech(this) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                ttsReady = true
+                val settings = storage.loadSettings()
+                tts?.language = if (settings.preferBritishVoice) Locale.UK else Locale.US
+                tts?.setSpeechRate(settings.speechRate)
+                tts?.setPitch(settings.speechPitch)
+                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {
+                        mainHandler.post {
+                            isSpeaking = true
+                            stopRecognizer()
+                        }
+                    }
+
+                    override fun onDone(utteranceId: String?) {
+                        mainHandler.post {
+                            isSpeaking = false
+                            scheduleRestart(300L)
+                        }
+                    }
+
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        mainHandler.post {
+                            isSpeaking = false
+                            scheduleRestart(450L)
+                        }
+                    }
+                })
+            }
+        }
+    }
+
+    private fun speak(text: String, followUp: Boolean = false) {
+        awaitFollowUpCommand = followUp
+        if (!ttsReady) {
+            scheduleRestart(400L)
+            return
+        }
+        val clean = text.replace(Regex("[*_`#]+"), "").trim()
+        if (clean.isEmpty()) {
+            scheduleRestart(350L)
+            return
+        }
+        stopRecognizer()
+        tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, UUID.randomUUID().toString())
+    }
+
+    private fun scheduleRestart(delayMs: Long) {
+        mainHandler.removeCallbacks(restartRunnable)
+        if (!isStopping && !isSpeaking) {
+            mainHandler.postDelayed(restartRunnable, delayMs)
+        }
+    }
+
+    private fun startListeningCycle() {
+        if (isStopping || isSpeaking) return
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            updateNotification("Speech recognition unavailable")
+            return
+        }
+        try {
+            stopRecognizer()
+            recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+                setRecognitionListener(listener)
+            }
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+            }
+            recognizer?.startListening(intent)
+        } catch (e: Exception) {
+            Log.e(TAG, "Background SpeechRecognizer failed", e)
+            scheduleRestart(1200L)
+        }
+    }
+
+    private fun stopRecognizer() {
+        runCatching {
+            recognizer?.stopListening()
+            recognizer?.cancel()
+            recognizer?.destroy()
+        }
+        recognizer = null
+    }
+
+    private val listener = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) {}
+        override fun onBeginningOfSpeech() {}
+        override fun onRmsChanged(rmsdB: Float) {}
+        override fun onBufferReceived(buffer: ByteArray?) {}
+        override fun onEndOfSpeech() {}
+
+        override fun onError(error: Int) {
+            val delay = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 1200L else 550L
+            scheduleRestart(delay)
+        }
+
+        override fun onResults(results: Bundle?) {
+            val spoken = results
+                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                ?.firstOrNull()
+                ?.trim()
+                .orEmpty()
+
+            if (spoken.isEmpty()) {
+                scheduleRestart(450L)
+                return
+            }
+
+            if (awaitFollowUpCommand) {
+                awaitFollowUpCommand = false
+                processCommand(spoken)
+                return
+            }
+
+            val low = spoken.lowercase(Locale.ROOT)
+            val marker = when {
+                low.contains("hey jarvis") -> "hey jarvis"
+                low.startsWith("jarvis") -> "jarvis"
+                else -> null
+            }
+            if (marker == null) {
+                scheduleRestart(450L)
+                return
+            }
+
+            val idx = low.indexOf(marker)
+            val command = spoken.substring(idx + marker.length)
+                .trimStart(',', ' ', '.', '!', ':')
+                .trim()
+            if (command.isEmpty()) {
+                speak("At your service, sir.", followUp = true)
+            } else {
+                processCommand(command)
+            }
+        }
+
+        override fun onPartialResults(partialResults: Bundle?) {}
+        override fun onEvent(eventType: Int, params: Bundle?) {}
+    }
+
+    private fun processCommand(command: String) {
+        updateNotification("Processing: \"$command\"")
+        serviceScope.launch {
+            try {
+                val decision = aiEngine.askJarvis(
+                    userPrompt = command,
+                    chatHistory = emptyList(),
+                    timeDateNow = deviceTools.getTimeAndDate(),
+                    battery = deviceTools.getBatteryStatus(),
+                    torchOn = deviceTools.isTorchOn,
+                    noteCount = storage.loadNotes().size,
+                    customTools = storage.loadCustomTools(),
+                )
+                val outcome = executeBackgroundDecision(decision)
+                JarvisRuntimeBridge.emitBackgroundEvent(
+                    BackgroundEvent(
+                        userText = command,
+                        jarvisReply = outcome.first,
+                        toolBadge = outcome.second,
+                    )
+                )
+                updateNotification("Listening for \"Hey Jarvis\"…")
+                speak(outcome.first)
+            } catch (e: Exception) {
+                Log.e(TAG, "Background command failed", e)
+                val err = "Sorry sir, ${e.localizedMessage ?: "command failed."}"
+                updateNotification("Listening for \"Hey Jarvis\"…")
+                speak(err)
+            }
+        }
+    }
+
+    private fun executeBackgroundDecision(d: JarvisAiDecision): Pair<String, String?> {
+        val acc = JarvisAccessibilityService.instance
+        val screenResult: Result<String>? = when (d.action) {
+            "screen_back" -> acc?.goBack() ?: noAccError()
+            "screen_home" -> acc?.goHome() ?: noAccError()
+            "screen_recents" -> acc?.openRecents() ?: noAccError()
+            "screen_notifications" -> acc?.openNotifications() ?: noAccError()
+            "screen_quick_settings" -> acc?.openQuickSettings() ?: noAccError()
+            "screen_screenshot" -> acc?.takeScreenShot() ?: noAccError()
+            "screen_lock" -> acc?.lockDevice() ?: noAccError()
+            "screen_read" -> acc?.readScreenSummary() ?: noAccError()
+            "screen_tap_text" -> acc?.tapByText(d.query.ifBlank { d.label }) ?: noAccError()
+            "screen_scroll" -> acc?.scrollScreen(d.label.ifBlank { "down" }) ?: noAccError()
+            "screen_type_text" -> acc?.typeText(d.message.ifBlank { d.query }) ?: noAccError()
+            else -> null
+        }
+        if (screenResult != null) {
+            return screenResult.fold(
+                onSuccess = { "${d.reply}\n$it" to "SCREEN · ${d.action}" },
+                onFailure = { "Apologies, sir. ${it.localizedMessage}" to "SCREEN · ERROR" },
+            )
+        }
+
+        return when (d.action) {
+            "get_time_date" -> "${d.reply} ${deviceTools.getTimeAndDate()}" to "BG · time_date"
+            "get_battery_status" -> {
+                val b = deviceTools.getBatteryStatus()
+                "${d.reply} Battery is at ${b.percentage} percent, ${b.statusLabel}." to "BG · battery"
+            }
+            "toggle_flashlight" -> {
+                deviceTools.toggleFlashlight(d.enabled).fold(
+                    onSuccess = { d.reply to "BG · flashlight" },
+                    onFailure = { "Flashlight error: ${it.localizedMessage}" to "BG · ERROR" },
+                )
+            }
+            "vibrate_device" -> {
+                deviceTools.vibrate(d.vibrationPattern)
+                d.reply to "BG · vibrate"
+            }
+            "calculate_math" -> SafeMathEvaluator.evaluate(d.expression).fold(
+                onSuccess = { "${d.reply} ${SafeMathEvaluator.format(it)}" to "BG · math" },
+                onFailure = { "Calculation failed: ${it.localizedMessage}" to "BG · ERROR" },
+            )
+            "open_app" -> deviceTools.openApp(d.appName).fold(
+                onSuccess = { d.reply to "BG · open_app" },
+                onFailure = { "Could not open ${d.appName}: ${it.localizedMessage}" to "BG · ERROR" },
+            )
+            "call_phone" -> deviceTools.dialPhone(d.phoneNumber, allowDirectCall = true).fold(
+                onSuccess = { d.reply to "BG · call" },
+                onFailure = { "Call failed: ${it.localizedMessage}" to "BG · ERROR" },
+            )
+            "send_sms" -> deviceTools.sendSms(d.phoneNumber, d.message, allowDirectSend = true).fold(
+                onSuccess = { d.reply to "BG · sms" },
+                onFailure = { "SMS failed: ${it.localizedMessage}" to "BG · ERROR" },
+            )
+            "open_whatsapp" -> deviceTools.openWhatsApp(d.phoneNumber, d.message).fold(
+                onSuccess = { d.reply to "BG · whatsapp" },
+                onFailure = { "WhatsApp failed: ${it.localizedMessage}" to "BG · ERROR" },
+            )
+            "open_url" -> deviceTools.openUrl(d.url).fold(
+                onSuccess = { d.reply to "BG · url" },
+                onFailure = { "URL failed: ${it.localizedMessage}" to "BG · ERROR" },
+            )
+            "open_maps" -> deviceTools.openMaps(d.destination).fold(
+                onSuccess = { d.reply to "BG · maps" },
+                onFailure = { "Maps failed: ${it.localizedMessage}" to "BG · ERROR" },
+            )
+            "search_youtube" -> deviceTools.searchYouTube(d.query).fold(
+                onSuccess = { d.reply to "BG · youtube" },
+                onFailure = { "YouTube failed: ${it.localizedMessage}" to "BG · ERROR" },
+            )
+            else -> d.reply to "BG · VOICE"
+        }
+    }
+
+    private fun noAccError(): Result<String> =
+        Result.failure(IllegalStateException("Enable Jarvis Screen Control in Android Accessibility Settings first."))
+
+    private fun stopSelfCleanly() {
+        isStopping = true
+        mainHandler.removeCallbacksAndMessages(null)
+        stopRecognizer()
+        JarvisRuntimeBridge.setBackgroundServiceRunning(false, "Stopped")
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        isStopping = true
+        mainHandler.removeCallbacksAndMessages(null)
+        stopRecognizer()
+        runCatching {
+            tts?.stop()
+            tts?.shutdown()
+        }
+        tts = null
+        serviceScope.cancel()
+        JarvisRuntimeBridge.setBackgroundServiceRunning(false, "Stopped")
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    companion object {
+        private const val TAG = "JarvisBgService"
+        private const val BG_CHANNEL_ID = "jarvis_bg_listen_channel"
+        private const val NOTIFICATION_ID = 7001
+        private const val ACTION_STOP = "com.example.jarvis.ACTION_STOP_BG"
+
+        fun start(context: Context) {
+            val intent = Intent(context, JarvisBackgroundService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        fun stop(context: Context) {
+            context.stopService(Intent(context, JarvisBackgroundService::class.java))
+        }
+    }
+}

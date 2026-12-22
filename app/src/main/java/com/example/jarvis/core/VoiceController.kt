@@ -1,0 +1,361 @@
+package com.example.jarvis.core
+
+import android.content.Context
+import android.content.Intent
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.util.Log
+import com.example.jarvis.data.JarvisSettings
+import java.util.Locale
+import java.util.UUID
+
+class VoiceController(
+    private val context: Context,
+    private val onPartialTranscript: (String) -> Unit,
+    private val onCommandRecognized: (String) -> Unit,
+    private val onWakeWordOnly: () -> Unit,
+    private val onRmsChanged: (Float) -> Unit,
+    private val onListeningStateChanged: (isListening: Boolean, isWakeStandby: Boolean) -> Unit,
+    private val onSpeakingStateChanged: (Boolean) -> Unit,
+    private val onError: (String) -> Unit,
+) {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var recognizer: SpeechRecognizer? = null
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+
+    private var wakeModeActive = false
+    private var pushToTalkActive = false
+    private var awaitCommandAfterWake = false
+    private var isSpeaking = false
+    private var isForeground = false
+    private var hasMicPermission = false
+    private var currentSettings = JarvisSettings()
+
+    private val restartRunnable = Runnable {
+        if (shouldListenInBackground()) {
+            startInternalRecognizer()
+        }
+    }
+
+    init {
+        initTts()
+    }
+
+    private fun initTts() {
+        runCatching {
+            tts = TextToSpeech(context.applicationContext) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    ttsReady = true
+                    applyVoicePreferences()
+                    tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                        override fun onStart(utteranceId: String?) {
+                            mainHandler.post {
+                                isSpeaking = true
+                                stopRecognizerSafely()
+                                onSpeakingStateChanged(true)
+                            }
+                        }
+
+                        override fun onDone(utteranceId: String?) {
+                            mainHandler.post {
+                                isSpeaking = false
+                                onSpeakingStateChanged(false)
+                                if (awaitCommandAfterWake && isForeground && hasMicPermission) {
+                                    awaitCommandAfterWake = false
+                                    pushToTalkActive = true
+                                    startInternalRecognizer()
+                                } else {
+                                    scheduleWakeRestartIfNeeded(280L)
+                                }
+                            }
+                        }
+
+                        @Deprecated("Deprecated in Java")
+                        override fun onError(utteranceId: String?) {
+                            mainHandler.post {
+                                isSpeaking = false
+                                onSpeakingStateChanged(false)
+                                scheduleWakeRestartIfNeeded(400L)
+                            }
+                        }
+                    })
+                } else {
+                    Log.w(TAG, "TextToSpeech initialization failed with status $status")
+                }
+            }
+        }.onFailure {
+            Log.e(TAG, "Unable to initialize TTS", it)
+        }
+    }
+
+    fun updateSettings(settings: JarvisSettings, micGranted: Boolean) {
+        val prevWake = wakeModeActive
+        currentSettings = settings
+        hasMicPermission = micGranted
+        wakeModeActive = settings.wakeWordEnabled
+        if (ttsReady) applyVoicePreferences()
+        if (wakeModeActive && !prevWake && isForeground && hasMicPermission && !isSpeaking && !pushToTalkActive) {
+            startInternalRecognizer()
+        } else if (!wakeModeActive && prevWake && !pushToTalkActive) {
+            stopRecognizerSafely()
+            onListeningStateChanged(false, false)
+        }
+    }
+
+    fun onForegroundChanged(foreground: Boolean, micGranted: Boolean) {
+        isForeground = foreground
+        hasMicPermission = micGranted
+        if (foreground) {
+            if (wakeModeActive && hasMicPermission && !isSpeaking && !pushToTalkActive) {
+                scheduleWakeRestartIfNeeded(200L)
+            }
+        } else {
+            mainHandler.removeCallbacks(restartRunnable)
+            pushToTalkActive = false
+            awaitCommandAfterWake = false
+            stopRecognizerSafely()
+            onListeningStateChanged(false, false)
+        }
+    }
+
+    fun togglePushToTalk(micGranted: Boolean) {
+        hasMicPermission = micGranted
+        if (!micGranted) {
+            onError("Microphone permission is required for voice commands.")
+            return
+        }
+        if (isSpeaking) {
+            stopSpeaking()
+        }
+        if (pushToTalkActive) {
+            pushToTalkActive = false
+            stopRecognizerSafely()
+            onListeningStateChanged(false, wakeModeActive)
+            scheduleWakeRestartIfNeeded(350L)
+        } else {
+            mainHandler.removeCallbacks(restartRunnable)
+            pushToTalkActive = true
+            startInternalRecognizer()
+        }
+    }
+
+    fun speak(text: String, followUpListen: Boolean = false) {
+        if (!ttsReady) return
+        val clean = text
+            .replace(Regex("[*_`#]+"), "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (clean.isEmpty()) return
+        awaitCommandAfterWake = followUpListen
+        mainHandler.removeCallbacks(restartRunnable)
+        stopRecognizerSafely()
+        tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, UUID.randomUUID().toString())
+    }
+
+    fun stopSpeaking() {
+        awaitCommandAfterWake = false
+        tts?.stop()
+        isSpeaking = false
+        onSpeakingStateChanged(false)
+        scheduleWakeRestartIfNeeded(300L)
+    }
+
+    private fun applyVoicePreferences() {
+        val engine = tts ?: return
+        val desiredLocale = if (currentSettings.preferBritishVoice) Locale.UK else Locale.US
+        val result = engine.setLanguage(desiredLocale)
+        if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
+            engine.setLanguage(Locale.getDefault())
+        }
+        if (currentSettings.preferBritishVoice) {
+            val ukMale = runCatching {
+                engine.voices?.firstOrNull { voice ->
+                    voice.locale.language == "en" &&
+                        voice.locale.country == "GB" &&
+                        (voice.name.contains("male", true) || voice.name.contains("gbd", true) || voice.name.contains("rjs", true))
+                } ?: engine.voices?.firstOrNull { it.locale.language == "en" && it.locale.country == "GB" }
+            }.getOrNull()
+            if (ukMale != null) {
+                engine.voice = ukMale
+            }
+        }
+        engine.setSpeechRate(currentSettings.speechRate.coerceIn(0.6f, 1.8f))
+        engine.setPitch(currentSettings.speechPitch.coerceIn(0.6f, 1.5f))
+    }
+
+    private fun shouldListenInBackground(): Boolean =
+        isForeground && hasMicPermission && wakeModeActive && !isSpeaking && !pushToTalkActive
+
+    private fun scheduleWakeRestartIfNeeded(delayMs: Long) {
+        mainHandler.removeCallbacks(restartRunnable)
+        if (shouldListenInBackground()) {
+            onListeningStateChanged(false, true)
+            mainHandler.postDelayed(restartRunnable, delayMs)
+        } else if (!pushToTalkActive) {
+            onListeningStateChanged(false, false)
+        }
+    }
+
+    private fun startInternalRecognizer() {
+        mainHandler.post {
+            if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+                pushToTalkActive = false
+                onListeningStateChanged(false, false)
+                onError("Speech recognition service is unavailable on this device. Please use text input.")
+                return@post
+            }
+            try {
+                stopRecognizerSafely()
+                recognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
+                    setRecognitionListener(listener)
+                }
+                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1600L)
+                }
+                onListeningStateChanged(pushToTalkActive, !pushToTalkActive && wakeModeActive)
+                recognizer?.startListening(intent)
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to start SpeechRecognizer", e)
+                pushToTalkActive = false
+                onListeningStateChanged(false, wakeModeActive)
+                onError(e.localizedMessage ?: "Unable to start microphone listener.")
+            }
+        }
+    }
+
+    private fun stopRecognizerSafely() {
+        runCatching {
+            recognizer?.stopListening()
+            recognizer?.cancel()
+            recognizer?.destroy()
+        }
+        recognizer = null
+        onRmsChanged(0f)
+    }
+
+    private val listener = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) {
+            onListeningStateChanged(pushToTalkActive, !pushToTalkActive && wakeModeActive)
+        }
+
+        override fun onBeginningOfSpeech() {}
+
+        override fun onRmsChanged(rmsdB: Float) {
+            val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
+            onRmsChanged(normalized)
+        }
+
+        override fun onBufferReceived(buffer: ByteArray?) {}
+
+        override fun onEndOfSpeech() {
+            onRmsChanged(0f)
+        }
+
+        override fun onError(error: Int) {
+            onRmsChanged(0f)
+            val wasPtt = pushToTalkActive
+            pushToTalkActive = false
+            val silentErrors = setOf(
+                SpeechRecognizer.ERROR_NO_MATCH,
+                SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
+                SpeechRecognizer.ERROR_CLIENT,
+            )
+            if (wasPtt && error !in silentErrors) {
+                val msg = when (error) {
+                    SpeechRecognizer.ERROR_AUDIO -> "Audio recording error."
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission required."
+                    SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Voice network error."
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Speech recognizer is busy."
+                    else -> "Could not recognize speech (code $error)."
+                }
+                onError(msg)
+            }
+            scheduleWakeRestartIfNeeded(if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 900L else 450L)
+        }
+
+        override fun onResults(results: Bundle?) {
+            val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+            val text = matches?.firstOrNull()?.trim().orEmpty()
+            val wasPtt = pushToTalkActive
+            pushToTalkActive = false
+            onPartialTranscript("")
+            onRmsChanged(0f)
+
+            if (text.isNotEmpty()) {
+                if (wasPtt) {
+                    onCommandRecognized(text)
+                } else if (wakeModeActive) {
+                    handleWakeUtterance(text)
+                }
+            }
+            scheduleWakeRestartIfNeeded(450L)
+        }
+
+        override fun onPartialResults(partialResults: Bundle?) {
+            val partial = partialResults
+                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                ?.firstOrNull()
+                ?.trim()
+                .orEmpty()
+            if (partial.isNotEmpty()) {
+                if (pushToTalkActive) {
+                    onPartialTranscript(partial)
+                } else if (wakeModeActive && containsWakeWord(partial)) {
+                    onPartialTranscript(partial)
+                }
+            }
+        }
+
+        override fun onEvent(eventType: Int, params: Bundle?) {}
+    }
+
+    private fun containsWakeWord(text: String): Boolean {
+        val low = text.lowercase(Locale.ROOT)
+        return low.contains("hey jarvis") || low.startsWith("jarvis")
+    }
+
+    private fun handleWakeUtterance(raw: String) {
+        val low = raw.lowercase(Locale.ROOT)
+        val marker = when {
+            low.contains("hey jarvis") -> "hey jarvis"
+            low.startsWith("jarvis") -> "jarvis"
+            else -> return
+        }
+        val idx = low.indexOf(marker)
+        val command = raw.substring(idx + marker.length)
+            .trimStart(',', ' ', '.', '!', ':')
+            .trim()
+        if (command.isNotEmpty()) {
+            onCommandRecognized(command)
+        } else {
+            onWakeWordOnly()
+        }
+    }
+
+    fun release() {
+        mainHandler.removeCallbacksAndMessages(null)
+        wakeModeActive = false
+        pushToTalkActive = false
+        stopRecognizerSafely()
+        runCatching {
+            tts?.stop()
+            tts?.shutdown()
+        }
+        tts = null
+    }
+
+    private companion object {
+        const val TAG = "VoiceController"
+    }
+}

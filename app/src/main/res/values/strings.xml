@@ -1,0 +1,37 @@
+<resources>
+    <string name="app_name">Jarvis</string>
+    <string name="brand_mark">J.A.R.V.I.S.</string>
+    <string name="subtitle_hud">JUST A RATHER VERY INTELLIGENT SYSTEM</string>
+    <string name="nav_command">Command</string>
+    <string name="nav_memory">Systems</string>
+    <string name="nav_settings">Settings</string>
+    <string name="status_idle">ONLINE</string>
+    <string name="status_standby">STANDBY · HEY JARVIS</string>
+    <string name="status_listening">LISTENING</string>
+    <string name="status_thinking">PROCESSING</string>
+    <string name="status_speaking">SPEAKING</string>
+    <string name="status_confirm">AWAITING APPROVAL</string>
+    <string name="status_error">DIAGNOSTIC ALERT</string>
+    <string name="mic_content_desc">Push to talk microphone</string>
+    <string name="orb_content_desc">Jarvis arc reactor voice interface</string>
+    <string name="input_placeholder">Command Jarvis, sir…</string>
+    <string name="send_content_desc">Send command</string>
+    <string name="wake_word_label">Wake Word</string>
+    <string name="torch_content_desc">Toggle flashlight</string>
+    <string name="replay_speech_desc">Speak message aloud</string>
+    <string name="stop_speech_desc">Stop speaking</string>
+    <string name="approve_action">Approve</string>
+    <string name="cancel_action">Cancel</string>
+    <string name="approve_tool">Approve &amp; Save</string>
+    <string name="reject_tool">Decline</string>
+    <string name="permissions_title">SYSTEM INITIALIZATION</string>
+    <string name="permissions_subtitle">Grant core sensor access so Jarvis can listen, alert, and execute approved actions.</string>
+    <string name="permissions_grant_btn">Grant &amp; Initialize</string>
+    <string name="permissions_skip_btn">Continue in Text Mode</string>
+    <string name="notification_channel_name">Jarvis Timers &amp; Reminders</string>
+    <string name="notification_channel_desc">Alerts for active timers and scheduled reminders</string>
+    <string name="bg_channel_name">Jarvis Background Listening</string>
+    <string name="bg_channel_desc">Persistent notification while Jarvis listens for Hey Jarvis in the background</string>
+    <string name="accessibility_service_label">Jarvis Screen Control</string>
+    <string name="accessibility_service_description">Allows Jarvis to perform back/home/recents actions, read visible screen text, scroll, tap buttons by name, and type text when you ask by voice.</string>
+</resources>

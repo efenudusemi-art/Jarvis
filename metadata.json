@@ -1,0 +1,6 @@
+{
+  "name": "Jarvis",
+  "description": "Voice-controlled AI phone assistant with arc-reactor interface, wake word listening, function calling, and safe device tools.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -11,13 +11,17 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 
 class GeminiRestClient {
     private val client = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .writeTimeout(10, TimeUnit.SECONDS)
+        .callTimeout(15, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(false)
         .build()
 
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
@@ -33,9 +37,10 @@ class GeminiRestClient {
         noteCount: Int,
         customTools: List<CustomTool>,
     ): JarvisAiDecision = withContext(Dispatchers.IO) {
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/${modelId}:generateContent?key=$apiKey"
+        val resolvedModel = modelId.trim().ifBlank { "gemini-3.5-flash-lite" }
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/${resolvedModel}:generateContent?key=$apiKey"
         val contents = JSONArray()
-        historyPairs.takeLast(12).forEach { (role, text) ->
+        historyPairs.takeLast(8).forEach { (role, text) ->
             contents.put(
                 JSONObject().apply {
                     put("role", role)
@@ -59,12 +64,18 @@ class GeminiRestClient {
             }
         )
 
+        val thinkingLevel = if (resolvedModel.contains("flash-lite", ignoreCase = true)) "MINIMAL" else "LOW"
         val payload = JSONObject().apply {
             put("systemInstruction", JSONObject().apply {
                 put("parts", JSONArray().put(JSONObject().put(
                     "text",
-                    "You are J.A.R.V.I.S., Tony Stark's witty, brief, loyal AI phone assistant. Always address the user as 'sir'. Use function calling whenever a phone action or tool applies."
+                    "You are J.A.R.V.I.S., Tony Stark's witty, brief, loyal AI phone assistant. Always address the user as 'sir'. Reply in 1-2 short sentences. Use function calling whenever a phone action or tool applies."
                 )))
+            })
+            put("generationConfig", JSONObject().apply {
+                put("maxOutputTokens", 300)
+                // Gemini 3+ models reject thinkingBudget=0 with HTTP 400; use MINIMAL/LOW thinkingLevel.
+                put("thinkingConfig", JSONObject().put("thinkingLevel", thinkingLevel))
             })
             put("tools", JSONArray().put(JSONObject().put("functionDeclarations", buildDeclarations(customTools))))
             put("contents", contents)
@@ -75,15 +86,28 @@ class GeminiRestClient {
             .post(payload.toString().toRequestBody(jsonMedia))
             .build()
 
-        client.newCall(req).execute().use { resp ->
-            val raw = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                val msg = runCatching {
-                    JSONObject(raw).optJSONObject("error")?.optString("message")
-                }.getOrNull().orEmpty().ifBlank { "HTTP ${resp.code}" }
-                throw IllegalStateException("Gemini REST error: $msg")
+        try {
+            client.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val apiMsg = runCatching {
+                        JSONObject(raw).optJSONObject("error")?.optString("message")
+                    }.getOrNull().orEmpty()
+                    val friendly = when (resp.code) {
+                        400 -> if ("key" in apiMsg.lowercase()) "Bad API key (400): $apiMsg" else "Bad request (400): ${apiMsg.ifBlank { "Check model ID and parameters." }}"
+                        401, 403 -> "Bad API key or unauthorized (${resp.code}): ${apiMsg.ifBlank { "Verify your Gemini key in Settings." }}"
+                        404 -> "Model '$resolvedModel' not found (404). Try gemini-3.5-flash-lite."
+                        429 -> "Quota exceeded / rate limit (429): ${apiMsg.ifBlank { "Wait a moment or check your billing quota." }}"
+                        else -> "Gemini error (${resp.code}): ${apiMsg.ifBlank { resp.message }}"
+                    }
+                    throw IllegalStateException(friendly)
+                }
+                parseResponse(raw)
             }
-            parseResponse(raw)
+        } catch (e: UnknownHostException) {
+            throw IllegalStateException("No internet connection. Unable to reach Gemini API.", e)
+        } catch (e: SocketTimeoutException) {
+            throw IllegalStateException("Request timed out after 15 seconds. Check your internet connection.", e)
         }
     }
 
@@ -123,6 +147,8 @@ class GeminiRestClient {
         addDecl("open_wifi_settings", "Open Wi-Fi settings.")
         addDecl("open_bluetooth_settings", "Open Bluetooth settings.")
         addDecl("read_notifications", "Read recent phone notifications.")
+        addDecl("get_current_time", "Get the current device clock time.")
+        addDecl("get_date", "Get the current device date and weekday.")
         addDecl("get_time_date", "Get current time and date.")
         addDecl("calculate_math", "Evaluate a math expression.", mapOf("expression" to ("STRING" to "Math expression")), listOf("expression"))
         addDecl("save_note", "Save a note.", mapOf("noteText" to ("STRING" to "Note body")), listOf("noteText"))

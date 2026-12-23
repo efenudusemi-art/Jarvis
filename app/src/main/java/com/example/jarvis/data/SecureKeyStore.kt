@@ -47,6 +47,6 @@ class SecureKeyStore(context: Context) {
         private const val FILE_NAME = "jarvis_secure_prefs"
         private const val KEY_GEMINI_API_KEY = "gemini_api_key"
         private const val KEY_GEMINI_MODEL = "gemini_model_id"
-        const val DEFAULT_MODEL = "gemini-3.8-flash"
+        const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
     }
 }

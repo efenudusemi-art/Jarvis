@@ -50,6 +50,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.jarvis.core.CrashReporter
 import com.example.jarvis.data.MainTab
 import com.example.jarvis.ui.JarvisViewModel
 import com.example.jarvis.ui.components.starkHudBackdrop
@@ -65,6 +66,9 @@ import com.example.ui.theme.ObsidianPanel
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // Install global crash recorder before anything else runs.
+        CrashReporter.install(this)
 
         // STEP 1: Configure Firebase App Check with launch intent before UI or ViewModels.
         configureAppCheck(this, intent)
@@ -299,6 +303,7 @@ private fun JarvisTabContent(
             onOpenOverlaySettings = viewModel::openOverlaySettings,
             onRequestPermissions = onRequestPermissions,
             onReplayOnboarding = viewModel::replayOnboarding,
+            onClearLastCrash = viewModel::clearLastCrash,
             onClearChat = viewModel::clearConversation,
         )
     }

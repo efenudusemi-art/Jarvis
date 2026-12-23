@@ -23,23 +23,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 
-private const val TAG = "JarvisAiEngine"
-private const val PRIMARY_TIMEOUT_MS = 25_000L
-private const val FALLBACK_TIMEOUT_MS = 35_000L
-
-private val TRANSIENT_HTTP_REGEX = Regex("\\b(?:429|503|504)\\b")
-private val NON_TRANSIENT_HTTP_REGEX = Regex("\\b(?:400|401|403)\\b")
-private val TRANSIENT_PHRASES = listOf(
-    "unavailable",
-    "overloaded",
-    "high demand",
-    "resource exhausted",
-    "resource_exhausted",
-    "quota",
-    "rate limit",
-    "too many requests",
-    "deadline exceeded",
-)
+private const val REQUEST_TIMEOUT_MS = 15_000L
+private const val FAST_MODEL_NAME = "gemini-3.5-flash-lite"
 
 private val ALLOWED_ACTIONS = listOf(
     "none",
@@ -59,6 +44,8 @@ private val ALLOWED_ACTIONS = listOf(
     "open_wifi_settings",
     "open_bluetooth_settings",
     "read_notifications",
+    "get_current_time",
+    "get_date",
     "get_time_date",
     "calculate_math",
     "save_note",
@@ -145,7 +132,9 @@ class JarvisAiEngine {
             - `open_wifi_settings`: open Android Wi-Fi settings.
             - `open_bluetooth_settings`: open Android Bluetooth settings.
             - `read_notifications`: read recent phone notifications captured by Jarvis Notification Reader.
-            - `get_time_date`: read the exact current device clock and date.
+            - `get_current_time`: read the exact current device clock time (backup tool).
+            - `get_date`: read the exact current device date and weekday (backup tool).
+            - `get_time_date`: read both current device clock and date.
             - `calculate_math`: evaluate an exact expression using the local math engine.
             - `save_note`: save a note locally.
             - `list_notes`: show saved notes.
@@ -171,53 +160,51 @@ class JarvisAiEngine {
         )
     }
 
-    private fun createModel(modelName: String, level: ThinkingLevel): GenerativeModel =
+    private fun createModel(): GenerativeModel =
         Firebase.ai.generativeModel(
-            modelName = modelName,
+            modelName = FAST_MODEL_NAME,
             systemInstruction = buildSystemPrompt(),
             generationConfig = generationConfig {
                 responseMimeType = "application/json"
                 responseSchema = decisionSchema
-                maxOutputTokens = 4096
+                maxOutputTokens = 300
                 thinkingConfig = thinkingConfig {
-                    thinkingLevel = level
+                    // Gemini 3+ rejects thinkingBudget=0 with HTTP 400; MINIMAL disables deep reasoning on Flash-Lite.
+                    thinkingLevel = ThinkingLevel.MINIMAL
                 }
             },
         )
 
-    private val primaryModel by lazy {
-        // gemini-4-hydrogen defaults to HIGH and rejects MINIMAL with HTTP 400; LOW minimizes latency safely.
-        createModel(modelName = "gemini-4-hydrogen", level = ThinkingLevel.LOW)
-    }
+    private val fastModel by lazy { createModel() }
 
-    private val fallbackModel by lazy {
-        createModel(modelName = "gemini-3.5-flash-lite", level = ThinkingLevel.MINIMAL)
-    }
-
-    private fun isTransientFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) return true
-        if (e is ServerException) {
-            val msg = e.message.orEmpty().lowercase()
-            if ("app check" in msg || NON_TRANSIENT_HTTP_REGEX.containsMatchIn(msg)) return false
-            return TRANSIENT_HTTP_REGEX.containsMatchIn(msg) ||
-                TRANSIENT_PHRASES.any { it in msg }
-        }
-        return false
-    }
-
-    private suspend fun <T> runWithFallback(block: suspend (GenerativeModel) -> T): T {
-        try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primaryModel) }
+    private suspend fun <T> runFast(block: suspend (GenerativeModel) -> T): T {
+        return try {
+            withTimeout(REQUEST_TIMEOUT_MS) { block(fastModel) }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; failing over", e)
+            throw IllegalStateException("Request timed out after 15 seconds. Check your internet connection and try again.")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (!isTransientFailure(e)) throw e
-            Log.w(TAG, "Primary model transient failure; failing over", e)
+            throw IllegalStateException(formatReadableError(e), e)
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallbackModel) }
+    }
+
+    private fun formatReadableError(e: Exception): String {
+        val raw = e.message.orEmpty()
+        val low = raw.lowercase()
+        return when {
+            e is RequestTimeoutException || "timeout" in low ->
+                "Request timed out after 15 seconds."
+            e is QuotaExceededException || "429" in low || "quota" in low || "rate limit" in low || "resource_exhausted" in low ->
+                "Quota exceeded or rate limited (429). Please wait or check your Gemini plan."
+            "api key" in low || "401" in low || "403" in low || "permission_denied" in low || "unauthorized" in low ->
+                "Bad API key or unauthorized request. Check your key in Settings."
+            "unknownhost" in low || "unable to resolve host" in low || "network" in low || "connect" in low || "no address" in low ->
+                "No internet connection. Please check Wi-Fi or mobile data."
+            raw.isNotBlank() -> raw
+            else -> "AI request failed (${e.javaClass.simpleName})."
+        }
     }
 
     suspend fun askJarvis(
@@ -250,16 +237,10 @@ class JarvisAiEngine {
             $userPrompt
         """.trimIndent()
 
-        val rawJson = runWithFallback { model ->
-            val chat = model.startChat(history = chatHistory.takeLast(12))
-            val buffer = StringBuilder()
-            chat.sendMessageStream(enrichedPrompt).collect { chunk ->
-                val delta = chunk.text
-                if (!delta.isNullOrEmpty()) {
-                    buffer.append(delta)
-                }
-            }
-            buffer.toString()
+        val rawJson = runFast { model ->
+            val chat = model.startChat(history = chatHistory.takeLast(8))
+            val response = chat.sendMessage(enrichedPrompt)
+            response.text.orEmpty()
         }
 
         if (rawJson.isBlank()) {
@@ -296,7 +277,7 @@ class JarvisAiEngine {
             - `none` ONLY when the goal is complete, impossible, or requires a dangerous irreversible confirmation (payment, deleting, calling, sending SMS, installing). Explain briefly in `reply`.
         """.trimIndent()
 
-        val rawJson = runWithFallback { model ->
+        val rawJson = runFast { model ->
             val response = model.generateContent(prompt)
             response.text.orEmpty()
         }

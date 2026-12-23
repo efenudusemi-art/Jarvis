@@ -205,12 +205,13 @@ class DeviceTools(private val context: Context) {
         return BatteryTelemetry(pct, charging, tempC, label, source)
     }
 
-    fun getTimeAndDate(): String {
-        val now = Date()
-        val clock = SimpleDateFormat("h:mm a", Locale.getDefault()).format(now)
-        val day = SimpleDateFormat("EEEE, MMMM d, yyyy", Locale.getDefault()).format(now)
-        return "$clock — $day"
-    }
+    fun getCurrentTime(): String =
+        SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
+
+    fun getCurrentDate(): String =
+        SimpleDateFormat("EEEE, MMMM d, yyyy", Locale.getDefault()).format(Date())
+
+    fun getTimeAndDate(): String = "${getCurrentTime()} — ${getCurrentDate()}"
 
     fun dialPhone(number: String, allowDirectCall: Boolean = false): Result<String> = runCatching {
         val sanitized = number.replace(Regex("[^+0-9*#]"), "")
@@ -325,6 +326,18 @@ class DeviceTools(private val context: Context) {
         "Media volume set to $clamped%."
     }
 
+    fun adjustVolume(deltaPercent: Int): Result<String> = runCatching {
+        val audio = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            ?: error("Audio service unavailable.")
+        val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val current = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
+        val currentPct = (current * 100) / max
+        val nextPct = (currentPct + deltaPercent).coerceIn(0, 100)
+        val target = (max * nextPct) / 100
+        audio.setStreamVolume(AudioManager.STREAM_MUSIC, target, AudioManager.FLAG_SHOW_UI)
+        "Media volume adjusted to $nextPct%."
+    }
+
     fun openWifiSettings(): Result<String> = runCatching {
         startExternal(Intent(Settings.ACTION_WIFI_SETTINGS))
         "Wi-Fi settings opened."
@@ -378,7 +391,11 @@ class DeviceTools(private val context: Context) {
 
     private fun startExternal(intent: Intent) {
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        context.startActivity(intent)
+        try {
+            context.startActivity(intent)
+        } catch (e: Exception) {
+            throw IllegalStateException("Could not open requested app or screen: ${e.localizedMessage ?: "No app available."}", e)
+        }
     }
 
     fun postNotification(title: String, body: String, id: Int) {

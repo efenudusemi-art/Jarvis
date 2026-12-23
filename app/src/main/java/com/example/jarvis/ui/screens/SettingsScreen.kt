@@ -39,7 +39,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.jarvis.data.JarvisSettings
@@ -64,10 +67,13 @@ fun SettingsScreen(
     onOpenOverlaySettings: () -> Unit,
     onRequestPermissions: () -> Unit,
     onReplayOnboarding: () -> Unit,
+    onClearLastCrash: () -> Unit,
     onClearChat: () -> Unit,
 ) {
+    val clipboard = LocalClipboardManager.current
     var apiKeyDraft by remember(initialApiKey) { mutableStateOf(initialApiKey) }
     var modelDraft by remember(state.customModelId) { mutableStateOf(state.customModelId) }
+    var crashCopied by remember { mutableStateOf(false) }
     val s = state.settings
     Column(
         modifier = Modifier
@@ -305,6 +311,52 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                }
+            }
+
+            // Last Crash Diagnostic Card
+            if (!state.lastCrashReport.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = HudSurface.copy(alpha = 0.92f),
+                    border = BorderStroke(1.dp, SignalRed.copy(alpha = 0.7f)),
+                    modifier = Modifier.fillMaxWidth().testTag("last_crash_card"),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "LAST CRASH",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = SignalRed,
+                        )
+                        Text(
+                            text = state.lastCrashReport,
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = {
+                                    clipboard.setText(AnnotatedString(state.lastCrashReport))
+                                    crashCopied = true
+                                },
+                                modifier = Modifier.weight(1f).testTag("copy_crash_button"),
+                            ) {
+                                Text(if (crashCopied) "Copied!" else "Copy Crash")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    crashCopied = false
+                                    onClearLastCrash()
+                                },
+                                modifier = Modifier.weight(1f).testTag("clear_crash_button"),
+                            ) {
+                                Text("Clear")
+                            }
+                        }
+                    }
                 }
             }
 

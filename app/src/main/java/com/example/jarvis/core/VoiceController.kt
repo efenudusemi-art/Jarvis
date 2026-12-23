@@ -37,6 +37,7 @@ class VoiceController(
     private var isForeground = false
     private var hasMicPermission = false
     private var currentSettings = JarvisSettings()
+    private var consecutiveErrors = 0
 
     private val restartRunnable = Runnable {
         if (shouldListenInBackground()) {
@@ -196,11 +197,18 @@ class VoiceController(
     private fun scheduleWakeRestartIfNeeded(delayMs: Long) {
         mainHandler.removeCallbacks(restartRunnable)
         if (shouldListenInBackground()) {
+            val safeDelay = delayMs.coerceAtLeast(BASE_RESTART_DELAY_MS)
             onListeningStateChanged(false, true)
-            mainHandler.postDelayed(restartRunnable, delayMs)
+            mainHandler.postDelayed(restartRunnable, safeDelay)
         } else if (!pushToTalkActive) {
             onListeningStateChanged(false, false)
         }
+    }
+
+    private fun nextBackoffDelayMs(error: Int): Long {
+        consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(5)
+        val base = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 2_500L else BASE_RESTART_DELAY_MS
+        return (base * (1L shl (consecutiveErrors - 1))).coerceAtMost(MAX_BACKOFF_DELAY_MS)
     }
 
     private fun startInternalRecognizer() {
@@ -227,10 +235,10 @@ class VoiceController(
                 onListeningStateChanged(pushToTalkActive, !pushToTalkActive && wakeModeActive)
                 recognizer?.startListening(intent)
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to start SpeechRecognizer", e)
                 pushToTalkActive = false
                 onListeningStateChanged(false, wakeModeActive)
                 onError(e.localizedMessage ?: "Unable to start microphone listener.")
+                scheduleWakeRestartIfNeeded(nextBackoffDelayMs(SpeechRecognizer.ERROR_CLIENT))
             }
         }
     }
@@ -282,10 +290,11 @@ class VoiceController(
                 }
                 onError(msg)
             }
-            scheduleWakeRestartIfNeeded(if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 900L else 450L)
+            scheduleWakeRestartIfNeeded(nextBackoffDelayMs(error))
         }
 
         override fun onResults(results: Bundle?) {
+            consecutiveErrors = 0
             val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             val text = matches?.firstOrNull()?.trim().orEmpty()
             val wasPtt = pushToTalkActive
@@ -300,7 +309,7 @@ class VoiceController(
                     handleWakeUtterance(text)
                 }
             }
-            scheduleWakeRestartIfNeeded(450L)
+            scheduleWakeRestartIfNeeded(BASE_RESTART_DELAY_MS)
         }
 
         override fun onPartialResults(partialResults: Bundle?) {
@@ -358,5 +367,7 @@ class VoiceController(
 
     private companion object {
         const val TAG = "VoiceController"
+        const val BASE_RESTART_DELAY_MS = 1_500L
+        const val MAX_BACKOFF_DELAY_MS = 15_000L
     }
 }

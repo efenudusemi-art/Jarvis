@@ -52,6 +52,7 @@ class JarvisBackgroundService : Service() {
     private var isSpeaking = false
     private var isStopping = false
     private var awaitFollowUpCommand = false
+    private var consecutiveErrors = 0
 
     private val restartRunnable = Runnable {
         if (!isStopping && !isSpeaking) {
@@ -61,6 +62,7 @@ class JarvisBackgroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        CrashReporter.install(this)
         storage = JarvisStorage(this)
         secureKeys = SecureKeyStore(this)
         toolRepository = CustomToolRepository(JarvisDatabase.getInstance(this).customToolDao())
@@ -118,10 +120,13 @@ class JarvisBackgroundService : Service() {
     }
 
     private fun buildNotification(statusText: String): Notification {
+        val launchIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
         val openIntent = PendingIntent.getActivity(
             this,
             0,
-            Intent(this, MainActivity::class.java),
+            launchIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val stopIntent = PendingIntent.getService(
@@ -199,8 +204,14 @@ class JarvisBackgroundService : Service() {
     private fun scheduleRestart(delayMs: Long) {
         mainHandler.removeCallbacks(restartRunnable)
         if (!isStopping && !isSpeaking) {
-            mainHandler.postDelayed(restartRunnable, delayMs)
+            mainHandler.postDelayed(restartRunnable, delayMs.coerceAtLeast(BASE_RESTART_DELAY_MS))
         }
+    }
+
+    private fun nextBackoffDelayMs(error: Int): Long {
+        consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(5)
+        val base = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 2_500L else BASE_RESTART_DELAY_MS
+        return (base * (1L shl (consecutiveErrors - 1))).coerceAtMost(MAX_BACKOFF_DELAY_MS)
     }
 
     private fun startListeningCycle() {
@@ -222,9 +233,8 @@ class JarvisBackgroundService : Service() {
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
             }
             recognizer?.startListening(intent)
-        } catch (e: Exception) {
-            Log.e(TAG, "Background SpeechRecognizer failed", e)
-            scheduleRestart(1200L)
+        } catch (_: Exception) {
+            scheduleRestart(nextBackoffDelayMs(SpeechRecognizer.ERROR_CLIENT))
         }
     }
 
@@ -245,11 +255,11 @@ class JarvisBackgroundService : Service() {
         override fun onEndOfSpeech() {}
 
         override fun onError(error: Int) {
-            val delay = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 1200L else 550L
-            scheduleRestart(delay)
+            scheduleRestart(nextBackoffDelayMs(error))
         }
 
         override fun onResults(results: Bundle?) {
+            consecutiveErrors = 0
             val spoken = results
                 ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 ?.firstOrNull()
@@ -257,7 +267,7 @@ class JarvisBackgroundService : Service() {
                 .orEmpty()
 
             if (spoken.isEmpty()) {
-                scheduleRestart(450L)
+                scheduleRestart(BASE_RESTART_DELAY_MS)
                 return
             }
 
@@ -297,32 +307,46 @@ class JarvisBackgroundService : Service() {
         updateNotification("Processing: \"$command\"")
         serviceScope.launch {
             try {
-                val roomTools = toolRepository.getAllOnce().ifEmpty { storage.loadCustomTools() }
-                val customKey = secureKeys.getApiKey()
-                val decision = if (customKey.isNotBlank()) {
-                    restClient.askJarvis(
-                        apiKey = customKey,
-                        modelId = secureKeys.getModelId(),
-                        userPrompt = command,
-                        historyPairs = emptyList(),
-                        timeDateNow = deviceTools.getTimeAndDate(),
-                        battery = deviceTools.getBatteryStatus(),
-                        torchOn = deviceTools.isTorchOn,
-                        noteCount = storage.loadNotes().size,
-                        customTools = roomTools,
-                    )
+                // 1. Check local tools first without calling Gemini.
+                val localDecision = LocalCommandMatcher.match(command)
+                val decision = if (localDecision != null) {
+                    localDecision
                 } else {
-                    aiEngine.askJarvis(
-                        userPrompt = command,
-                        chatHistory = emptyList(),
-                        timeDateNow = deviceTools.getTimeAndDate(),
-                        battery = deviceTools.getBatteryStatus(),
-                        torchOn = deviceTools.isTorchOn,
-                        noteCount = storage.loadNotes().size,
-                        customTools = roomTools,
-                    )
+                    val (roomTools, customKey, modelId, battery, noteCount) = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                        val tools = runCatching { toolRepository.getAllOnce() }.getOrDefault(emptyList())
+                            .ifEmpty { storage.loadCustomTools() }
+                        val key = secureKeys.getApiKey()
+                        val model = secureKeys.getModelId()
+                        val bat = deviceTools.getBatteryStatus()
+                        val count = storage.loadNotes().size
+                        BackgroundSnapshot(tools, key, model, bat, count)
+                    }
+                    if (customKey.isNotBlank()) {
+                        restClient.askJarvis(
+                            apiKey = customKey,
+                            modelId = modelId,
+                            userPrompt = command,
+                            historyPairs = emptyList(),
+                            timeDateNow = deviceTools.getTimeAndDate(),
+                            battery = battery,
+                            torchOn = deviceTools.isTorchOn,
+                            noteCount = noteCount,
+                            customTools = roomTools,
+                        )
+                    } else {
+                        aiEngine.askJarvis(
+                            userPrompt = command,
+                            chatHistory = emptyList(),
+                            timeDateNow = deviceTools.getTimeAndDate(),
+                            battery = battery,
+                            torchOn = deviceTools.isTorchOn,
+                            noteCount = noteCount,
+                            customTools = roomTools,
+                        )
+                    }
                 }
-                val outcome = executeBackgroundDecision(decision)
+                val outcome = runCatching { executeBackgroundDecision(decision, userExplicit = true) }
+                    .getOrElse { "Action error, sir: ${it.localizedMessage ?: "unknown"}" to "BG · ERROR" }
                 JarvisRuntimeBridge.emitBackgroundEvent(
                     BackgroundEvent(
                         userText = command,
@@ -333,7 +357,6 @@ class JarvisBackgroundService : Service() {
                 updateNotification("Listening for \"Hey Jarvis\"…")
                 speak(outcome.first)
             } catch (e: Exception) {
-                Log.e(TAG, "Background command failed", e)
                 val err = "Sorry sir, ${e.localizedMessage ?: "command failed."}"
                 updateNotification("Listening for \"Hey Jarvis\"…")
                 speak(err)
@@ -341,7 +364,15 @@ class JarvisBackgroundService : Service() {
         }
     }
 
-    private fun executeBackgroundDecision(d: JarvisAiDecision): Pair<String, String?> {
+    private data class BackgroundSnapshot(
+        val tools: List<com.example.jarvis.data.CustomTool>,
+        val apiKey: String,
+        val modelId: String,
+        val battery: com.example.jarvis.data.BatteryTelemetry,
+        val noteCount: Int,
+    )
+
+    private fun executeBackgroundDecision(d: JarvisAiDecision, userExplicit: Boolean): Pair<String, String?> {
         val acc = JarvisAccessibilityService.instance
         val screenResult: Result<String>? = when (d.action) {
             "screen_back" -> acc?.goBack() ?: noAccError()
@@ -366,14 +397,16 @@ class JarvisBackgroundService : Service() {
         }
 
         return when (d.action) {
-            "get_time_date" -> "${d.reply} ${deviceTools.getTimeAndDate()}" to "BG · time_date"
+            "get_current_time" -> "${d.reply} ${deviceTools.getCurrentTime()}" to "LOCAL · time"
+            "get_date" -> "${d.reply} ${deviceTools.getCurrentDate()}" to "LOCAL · date"
+            "get_time_date" -> "${d.reply} ${deviceTools.getTimeAndDate()}" to "LOCAL · time_date"
             "get_battery_status" -> {
                 val b = deviceTools.getBatteryStatus()
-                "${d.reply} Battery is at ${b.percentage} percent, ${b.statusLabel}." to "BG · battery"
+                "${d.reply} Battery is at ${b.percentage} percent, ${b.statusLabel}." to "LOCAL · battery"
             }
             "toggle_flashlight" -> {
                 deviceTools.toggleFlashlight(d.enabled).fold(
-                    onSuccess = { d.reply to "BG · flashlight" },
+                    onSuccess = { d.reply to "LOCAL · flashlight" },
                     onFailure = { "Flashlight error: ${it.localizedMessage}" to "BG · ERROR" },
                 )
             }
@@ -385,52 +418,68 @@ class JarvisBackgroundService : Service() {
                 onSuccess = { "${d.reply} ${SafeMathEvaluator.format(it)}" to "BG · math" },
                 onFailure = { "Calculation failed: ${it.localizedMessage}" to "BG · ERROR" },
             )
-            "open_app" -> deviceTools.openApp(d.appName).fold(
-                onSuccess = { d.reply to "BG · open_app" },
-                onFailure = { "Could not open ${d.appName}: ${it.localizedMessage}" to "BG · ERROR" },
-            )
-            "call_phone" -> deviceTools.dialPhone(d.phoneNumber, allowDirectCall = true).fold(
-                onSuccess = { d.reply to "BG · call" },
-                onFailure = { "Call failed: ${it.localizedMessage}" to "BG · ERROR" },
-            )
-            "send_sms" -> deviceTools.sendSms(d.phoneNumber, d.message, allowDirectSend = true).fold(
-                onSuccess = { d.reply to "BG · sms" },
-                onFailure = { "SMS failed: ${it.localizedMessage}" to "BG · ERROR" },
-            )
-            "open_whatsapp" -> deviceTools.openWhatsApp(d.phoneNumber, d.message).fold(
+            "open_app" -> if (!userExplicit) {
+                "Refused opening app automatically." to "BG · BLOCKED"
+            } else {
+                deviceTools.openApp(d.appName).fold(
+                    onSuccess = { d.reply to "BG · open_app" },
+                    onFailure = { "Could not open ${d.appName}: ${it.localizedMessage}" to "BG · ERROR" },
+                )
+            }
+            "call_phone" -> if (!userExplicit) {
+                "Refused placing call automatically." to "BG · BLOCKED"
+            } else {
+                deviceTools.dialPhone(d.phoneNumber, allowDirectCall = true).fold(
+                    onSuccess = { d.reply to "BG · call" },
+                    onFailure = { "Call failed: ${it.localizedMessage}" to "BG · ERROR" },
+                )
+            }
+            "send_sms" -> if (!userExplicit) {
+                "Refused sending SMS automatically." to "BG · BLOCKED"
+            } else {
+                deviceTools.sendSms(d.phoneNumber, d.message, allowDirectSend = true).fold(
+                    onSuccess = { d.reply to "BG · sms" },
+                    onFailure = { "SMS failed: ${it.localizedMessage}" to "BG · ERROR" },
+                )
+            }
+            "open_whatsapp" -> if (!userExplicit) "Refused automatically." to "BG · BLOCKED" else deviceTools.openWhatsApp(d.phoneNumber, d.message).fold(
                 onSuccess = { d.reply to "BG · whatsapp" },
                 onFailure = { "WhatsApp failed: ${it.localizedMessage}" to "BG · ERROR" },
             )
-            "open_url" -> deviceTools.openUrl(d.url).fold(
+            "open_url" -> if (!userExplicit) "Refused automatically." to "BG · BLOCKED" else deviceTools.openUrl(d.url).fold(
                 onSuccess = { d.reply to "BG · url" },
                 onFailure = { "URL failed: ${it.localizedMessage}" to "BG · ERROR" },
             )
-            "open_maps" -> deviceTools.openMaps(d.destination).fold(
+            "open_maps" -> if (!userExplicit) "Refused automatically." to "BG · BLOCKED" else deviceTools.openMaps(d.destination).fold(
                 onSuccess = { d.reply to "BG · maps" },
                 onFailure = { "Maps failed: ${it.localizedMessage}" to "BG · ERROR" },
             )
-            "search_youtube" -> deviceTools.searchYouTube(d.query).fold(
+            "search_youtube" -> if (!userExplicit) "Refused automatically." to "BG · BLOCKED" else deviceTools.searchYouTube(d.query).fold(
                 onSuccess = { d.reply to "BG · youtube" },
                 onFailure = { "YouTube failed: ${it.localizedMessage}" to "BG · ERROR" },
             )
-            "web_search" -> deviceTools.webSearch(d.query).fold(
+            "web_search" -> if (!userExplicit) "Refused automatically." to "BG · BLOCKED" else deviceTools.webSearch(d.query).fold(
                 onSuccess = { d.reply to "BG · web" },
                 onFailure = { "Search failed: ${it.localizedMessage}" to "BG · ERROR" },
             )
             "read_notifications" -> JarvisRuntimeBridge.formatNotificationsSummary() to "BG · notifications"
             "set_volume" -> deviceTools.setVolume(d.seconds.coerceIn(0, 100)).fold(
-                onSuccess = { "$it ${d.reply}" to "BG · volume" },
+                onSuccess = { "$it ${d.reply}" to "LOCAL · volume" },
                 onFailure = { "Volume failed: ${it.localizedMessage}" to "BG · ERROR" },
             )
-            "open_wifi_settings" -> deviceTools.openWifiSettings().fold(
+            "adjust_volume" -> deviceTools.adjustVolume(d.seconds).fold(
+                onSuccess = { "$it ${d.reply}" to "LOCAL · volume" },
+                onFailure = { "Volume failed: ${it.localizedMessage}" to "BG · ERROR" },
+            )
+            "open_wifi_settings" -> if (!userExplicit) "Refused automatically." to "BG · BLOCKED" else deviceTools.openWifiSettings().fold(
                 onSuccess = { d.reply to "BG · wifi" },
                 onFailure = { "Wi-Fi settings failed: ${it.localizedMessage}" to "BG · ERROR" },
             )
-            "open_bluetooth_settings" -> deviceTools.openBluetoothSettings().fold(
+            "open_bluetooth_settings" -> if (!userExplicit) "Refused automatically." to "BG · BLOCKED" else deviceTools.openBluetoothSettings().fold(
                 onSuccess = { d.reply to "BG · bluetooth" },
                 onFailure = { "Bluetooth settings failed: ${it.localizedMessage}" to "BG · ERROR" },
             )
-            "set_alarm" -> {
+            "set_alarm" -> if (!userExplicit) "Refused automatically." to "BG · BLOCKED" else {
                 val hour = (d.seconds / 60).coerceIn(0, 23)
                 val min = (d.seconds % 60).coerceIn(0, 59)
                 deviceTools.setAlarm(hour, min, d.label).fold(
@@ -438,7 +487,7 @@ class JarvisBackgroundService : Service() {
                     onFailure = { "Alarm failed: ${it.localizedMessage}" to "BG · ERROR" },
                 )
             }
-            "add_calendar_event" -> deviceTools.addCalendarEvent(d.label, d.seconds, d.message).fold(
+            "add_calendar_event" -> if (!userExplicit) "Refused automatically." to "BG · BLOCKED" else deviceTools.addCalendarEvent(d.label, d.seconds, d.message).fold(
                 onSuccess = { "$it ${d.reply}" to "BG · calendar" },
                 onFailure = { "Calendar failed: ${it.localizedMessage}" to "BG · ERROR" },
             )
@@ -479,6 +528,8 @@ class JarvisBackgroundService : Service() {
         private const val BG_CHANNEL_ID = "jarvis_bg_listen_channel"
         private const val NOTIFICATION_ID = 7001
         private const val ACTION_STOP = "com.example.jarvis.ACTION_STOP_BG"
+        private const val BASE_RESTART_DELAY_MS = 1_500L
+        private const val MAX_BACKOFF_DELAY_MS = 15_000L
 
         fun start(context: Context) {
             val intent = Intent(context, JarvisBackgroundService::class.java)

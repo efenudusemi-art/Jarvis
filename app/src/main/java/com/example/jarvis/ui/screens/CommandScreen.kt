@@ -44,8 +44,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -99,20 +101,23 @@ fun CommandScreen(
         }
     }
 
+    val canSend by remember { derivedStateOf { draft.isNotBlank() } }
     val statusLabel = when (state.orbMode) {
         OrbMode.IDLE -> stringResource(R.string.status_idle)
         OrbMode.WAKE_STANDBY -> stringResource(R.string.status_standby)
         OrbMode.LISTENING -> stringResource(R.string.status_listening)
-        OrbMode.THINKING -> stringResource(R.string.status_thinking)
+        OrbMode.THINKING -> "Thinking..."
         OrbMode.SPEAKING -> stringResource(R.string.status_speaking)
         OrbMode.CONFIRM -> stringResource(R.string.status_confirm)
         OrbMode.ERROR -> stringResource(R.string.status_error)
     }
-    val statusColor = when (state.orbMode) {
-        OrbMode.IDLE, OrbMode.LISTENING, OrbMode.SPEAKING -> ArcCyan
-        OrbMode.WAKE_STANDBY, OrbMode.THINKING -> StarkCobalt
-        OrbMode.CONFIRM -> ReactorAmber
-        OrbMode.ERROR -> SignalRed
+    val statusColor = remember(state.orbMode) {
+        when (state.orbMode) {
+            OrbMode.IDLE, OrbMode.LISTENING, OrbMode.SPEAKING -> ArcCyan
+            OrbMode.WAKE_STANDBY, OrbMode.THINKING -> StarkCobalt
+            OrbMode.CONFIRM -> ReactorAmber
+            OrbMode.ERROR -> SignalRed
+        }
     }
 
     Column(
@@ -293,6 +298,35 @@ fun CommandScreen(
                     onRejectTool = onRejectTool,
                 )
             }
+            if (state.isBusy) {
+                item(key = "thinking_indicator") {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = HudSurface.copy(alpha = 0.85f),
+                        border = BorderStroke(1.dp, ArcCyan.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .padding(vertical = 4.dp)
+                            .testTag("thinking_indicator"),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                color = ArcCyan,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = "Thinking...",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = ArcCyanBright,
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         // Quick Action Chips
@@ -377,7 +411,7 @@ fun CommandScreen(
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.Send,
                             contentDescription = stringResource(R.string.send_content_desc),
-                            tint = if (draft.isNotBlank()) ArcCyan else MaterialTheme.colorScheme.onSurfaceVariant,
+                            tint = if (canSend) ArcCyan else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 },

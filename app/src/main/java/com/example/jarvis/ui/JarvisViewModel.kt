@@ -4,12 +4,14 @@ import android.app.Application
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.jarvis.core.CrashReporter
 import com.example.jarvis.core.DeviceTools
 import com.example.jarvis.core.GeminiRestClient
 import com.example.jarvis.core.JarvisAccessibilityService
 import com.example.jarvis.core.JarvisAiEngine
 import com.example.jarvis.core.JarvisBackgroundService
 import com.example.jarvis.core.JarvisRuntimeBridge
+import com.example.jarvis.core.LocalCommandMatcher
 import com.example.jarvis.core.SafeMathEvaluator
 import com.example.jarvis.core.SafeScriptSandbox
 import com.example.jarvis.core.VoiceController
@@ -35,6 +37,7 @@ import com.example.jarvis.data.SystemsSubTab
 import com.google.firebase.ai.type.Content
 import com.google.firebase.ai.type.content
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
@@ -43,6 +46,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -80,6 +84,7 @@ data class JarvisUiState(
     val isSpeaking: Boolean = false,
     val currentTimeMs: Long = System.currentTimeMillis(),
     val bannerMessage: String? = null,
+    val lastCrashReport: String? = null,
     val customToolTestOutput: Pair<String, String>? = null, // toolName to output
 )
 
@@ -173,10 +178,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 hasFlashlightHardware = deviceTools.hasFlashlight(),
                 hasCustomApiKey = secureKeys.getApiKey().isNotBlank(),
                 customModelId = secureKeys.getModelId(),
+                lastCrashReport = CrashReporter.getLastCrash(application),
             )
         }
-        viewModelScope.launch {
-            toolRepository.migrateIfEmpty(loadedTools)
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { toolRepository.migrateIfEmpty(loadedTools) }
             toolRepository.allTools.collect { dbTools ->
                 _uiState.update { it.copy(customTools = dbTools) }
             }
@@ -224,16 +230,22 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 delay(1_000L)
                 val now = System.currentTimeMillis()
                 tick++
-                checkTimersAndReminders(now)
-                if (tick % 15 == 0) {
-                    _uiState.update {
-                        it.copy(
-                            currentTimeMs = now,
-                            battery = deviceTools.getBatteryStatus(),
-                        )
+                val state = _uiState.value
+                val hasActiveTimers = state.timers.any { !it.isCompleted }
+                val hasDueReminders = state.reminders.any { !it.isFired && now >= it.triggerAtMs }
+                if (hasActiveTimers || hasDueReminders) {
+                    checkTimersAndReminders(now)
+                    if (hasActiveTimers) {
+                        _uiState.update { it.copy(currentTimeMs = now) }
                     }
-                } else {
-                    _uiState.update { it.copy(currentTimeMs = now) }
+                }
+                if (tick % 30 == 0) {
+                    val freshBattery = withContext(Dispatchers.IO) {
+                        runCatching { deviceTools.getBatteryStatus() }.getOrDefault(state.battery)
+                    }
+                    if (freshBattery != state.battery) {
+                        _uiState.update { it.copy(battery = freshBattery) }
+                    }
                 }
             }
         }
@@ -408,6 +420,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             .onFailure { _uiState.update { s -> s.copy(bannerMessage = "Could not open Battery Optimization settings.") } }
     }
 
+    fun clearLastCrash() {
+        CrashReporter.clearLastCrash(getApplication())
+        _uiState.update { it.copy(lastCrashReport = null) }
+    }
+
     fun openOverlaySettings() {
         runCatching { deviceTools.openOverlaySettings() }
             .onFailure { _uiState.update { s -> s.copy(bannerMessage = "Could not open Overlay settings.") } }
@@ -434,7 +451,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun updateSettings(newSettings: JarvisSettings) {
-        storage.saveSettings(newSettings)
+        viewModelScope.launch(Dispatchers.IO) { runCatching { storage.saveSettings(newSettings) } }
         _uiState.update { it.copy(settings = newSettings) }
         voiceController.updateSettings(newSettings, deviceTools.hasRecordAudioPermission())
     }
@@ -499,54 +516,79 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         val prompt = rawText.trim()
         if (prompt.isEmpty() || _uiState.value.isBusy) return
         appendMessage(ChatRole.USER, prompt)
+
+        // 1. Local tools first — instant execution without calling Gemini.
+        val localMatch = runCatching { LocalCommandMatcher.match(prompt) }.getOrNull()
+        if (localMatch != null) {
+            runCatching { handleAiDecision(localMatch) }
+                .onFailure { err -> showAiError("Local action error: ${err.localizedMessage ?: "unknown"}") }
+            refreshOrbMode()
+            return
+        }
+
         _uiState.update { it.copy(isBusy = true, partialTranscript = "", orbMode = OrbMode.THINKING) }
 
         viewModelScope.launch {
             try {
                 val state = _uiState.value
-                val customKey = secureKeys.getApiKey()
-                val decision = if (customKey.isNotBlank()) {
-                    restClient.askJarvis(
-                        apiKey = customKey,
+                val (customKey, modelId, battery, timeNow) = withContext(Dispatchers.IO) {
+                    CommandSnapshot(
+                        apiKey = secureKeys.getApiKey(),
                         modelId = secureKeys.getModelId(),
-                        userPrompt = prompt,
-                        historyPairs = restHistory.toList(),
-                        timeDateNow = deviceTools.getTimeAndDate(),
-                        battery = deviceTools.getBatteryStatus(),
-                        torchOn = deviceTools.isTorchOn,
-                        noteCount = state.notes.size,
-                        customTools = state.customTools,
+                        battery = runCatching { deviceTools.getBatteryStatus() }.getOrDefault(state.battery),
+                        timeNow = deviceTools.getTimeAndDate(),
                     )
-                } else {
-                    aiEngine.askJarvis(
-                        userPrompt = prompt,
-                        chatHistory = geminiHistory.toList(),
-                        timeDateNow = deviceTools.getTimeAndDate(),
-                        battery = deviceTools.getBatteryStatus(),
-                        torchOn = deviceTools.isTorchOn,
-                        noteCount = state.notes.size,
-                        customTools = state.customTools,
-                    )
+                }
+                val decision = withContext(Dispatchers.IO) {
+                    if (customKey.isNotBlank()) {
+                        restClient.askJarvis(
+                            apiKey = customKey,
+                            modelId = modelId,
+                            userPrompt = prompt,
+                            historyPairs = restHistory.toList(),
+                            timeDateNow = timeNow,
+                            battery = battery,
+                            torchOn = deviceTools.isTorchOn,
+                            noteCount = state.notes.size,
+                            customTools = state.customTools,
+                        )
+                    } else {
+                        aiEngine.askJarvis(
+                            userPrompt = prompt,
+                            chatHistory = geminiHistory.toList(),
+                            timeDateNow = timeNow,
+                            battery = battery,
+                            torchOn = deviceTools.isTorchOn,
+                            noteCount = state.notes.size,
+                            customTools = state.customTools,
+                        )
+                    }
                 }
                 geminiHistory.add(content("user") { text(prompt) })
                 geminiHistory.add(content("model") { text(decision.reply) })
                 restHistory.add("user" to prompt)
                 restHistory.add("model" to decision.reply)
-                handleAiDecision(decision)
+                runCatching { handleAiDecision(decision) }
+                    .onFailure { err -> showAiError("Action error: ${err.localizedMessage ?: "unknown"}") }
             } catch (e: TimeoutCancellationException) {
-                Log.e(TAG, "AI request timed out", e)
-                showAiError("Neural link timed out, sir. Please try again.")
+                showAiError("Request timed out after 15 seconds. Please check your internet connection.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "AI request failed", e)
-                showAiError(e.localizedMessage ?: "Unable to reach Jarvis core systems.")
+                showAiError(e.localizedMessage ?: "Unable to reach Jarvis AI. Check your API key or internet connection.")
             } finally {
                 _uiState.update { it.copy(isBusy = false) }
                 refreshOrbMode()
             }
         }
     }
+
+    private data class CommandSnapshot(
+        val apiKey: String,
+        val modelId: String,
+        val battery: BatteryTelemetry,
+        val timeNow: String,
+    )
 
     private fun showAiError(message: String) {
         appendMessage(ChatRole.JARVIS, message, toolBadge = "ERROR", isError = true)
@@ -559,9 +601,17 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             "none" -> {
                 respondAndSpeak(d.reply, null)
             }
+            "get_current_time" -> {
+                val now = deviceTools.getCurrentTime()
+                respondAndSpeak("The time is $now, sir.", "LOCAL · time")
+            }
+            "get_date" -> {
+                val day = deviceTools.getCurrentDate()
+                respondAndSpeak("Today is $day, sir.", "LOCAL · date")
+            }
             "get_time_date" -> {
                 val stamp = deviceTools.getTimeAndDate()
-                respondAndSpeak("${d.reply}\n$stamp", "TOOL · time_date")
+                respondAndSpeak("${d.reply}\n$stamp", "LOCAL · time_date")
             }
             "get_battery_status" -> {
                 val b = deviceTools.getBatteryStatus()
@@ -702,7 +752,13 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             }
             "set_volume" -> {
                 deviceTools.setVolume(d.seconds.coerceIn(0, 100)).fold(
-                    onSuccess = { respondAndSpeak("${d.reply}\n$it", "TOOL · volume") },
+                    onSuccess = { respondAndSpeak("${d.reply}\n$it", "LOCAL · volume") },
+                    onFailure = { respondAndSpeak("Volume error: ${it.localizedMessage}", "TOOL · ERROR", isError = true) },
+                )
+            }
+            "adjust_volume" -> {
+                deviceTools.adjustVolume(d.seconds).fold(
+                    onSuccess = { respondAndSpeak("${d.reply}\n$it", "LOCAL · volume") },
                     onFailure = { respondAndSpeak("Volume error: ${it.localizedMessage}", "TOOL · ERROR", isError = true) },
                 )
             }
@@ -984,8 +1040,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         )
         val updatedTools = _uiState.value.customTools
             .filterNot { it.name.equals(savedTool.name, ignoreCase = true) } + savedTool
-        storage.saveCustomTools(updatedTools)
-        viewModelScope.launch { toolRepository.saveTool(savedTool) }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { storage.saveCustomTools(updatedTools) }
+            runCatching { toolRepository.saveTool(savedTool) }
+        }
 
         val testRun = SafeScriptSandbox.execute(savedTool.code, proposed.sampleInputJson)
         val outcome = testRun.fold(
@@ -1089,15 +1147,19 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         val updated = _uiState.value.customTools.map {
             if (it.id == toolId) it.copy(enabled = nextEnabled) else it
         }
-        storage.saveCustomTools(updated)
-        viewModelScope.launch { toolRepository.setEnabled(toolId, nextEnabled) }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { storage.saveCustomTools(updated) }
+            runCatching { toolRepository.setEnabled(toolId, nextEnabled) }
+        }
         _uiState.update { it.copy(customTools = updated) }
     }
 
     fun deleteCustomTool(toolId: String) {
         val updated = _uiState.value.customTools.filterNot { it.id == toolId }
-        storage.saveCustomTools(updated)
-        viewModelScope.launch { toolRepository.delete(toolId) }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { storage.saveCustomTools(updated) }
+            runCatching { toolRepository.delete(toolId) }
+        }
         _uiState.update { it.copy(customTools = updated) }
     }
 
@@ -1147,7 +1209,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         )
         val nextList = (_uiState.value.messages + msg).takeLast(80)
         _uiState.update { it.copy(messages = nextList) }
-        storage.saveChatHistory(nextList)
+        viewModelScope.launch(Dispatchers.IO) { runCatching { storage.saveChatHistory(nextList) } }
     }
 
     override fun onCleared() {

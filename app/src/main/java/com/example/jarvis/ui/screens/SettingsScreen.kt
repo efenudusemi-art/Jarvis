@@ -59,6 +59,9 @@ fun SettingsScreen(
     onUpdateSettings: (JarvisSettings) -> Unit,
     onToggleBackgroundListening: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
+    onOpenNotificationListenerSettings: () -> Unit,
+    onRequestBatteryExemption: () -> Unit,
+    onOpenOverlaySettings: () -> Unit,
     onRequestPermissions: () -> Unit,
     onReplayOnboarding: () -> Unit,
     onClearChat: () -> Unit,
@@ -238,9 +241,35 @@ fun SettingsScreen(
                 PermissionStatusLine("Notifications (POST_NOTIFICATIONS)", state.hasNotificationPermission)
                 PermissionStatusLine("Direct Calls (CALL_PHONE)", state.hasCallPermission)
                 PermissionStatusLine("Direct SMS (SEND_SMS)", state.hasSmsPermission)
+                PermissionStatusLine("Notification Reader", state.isNotificationListenerEnabled)
+                PermissionStatusLine("Battery Optimization Exempt", state.isIgnoringBatteryOptimizations)
+                PermissionStatusLine("Draw Over Apps (Overlay)", state.canDrawOverlays)
                 PermissionStatusLine("Full App Launcher (QUERY_ALL_PACKAGES)", true)
                 PermissionStatusLine("Flashlight Hardware", state.hasFlashlightHardware)
                 Spacer(Modifier.height(4.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = onOpenNotificationListenerSettings,
+                        modifier = Modifier.weight(1f).testTag("settings_notif_reader_btn"),
+                    ) {
+                        Text("Notif Reader", style = MaterialTheme.typography.labelMedium)
+                    }
+                    OutlinedButton(
+                        onClick = onRequestBatteryExemption,
+                        modifier = Modifier.weight(1f).testTag("settings_battery_exempt_btn"),
+                    ) {
+                        Text("Battery Exempt", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+                OutlinedButton(
+                    onClick = onOpenOverlaySettings,
+                    modifier = Modifier.fillMaxWidth().testTag("settings_overlay_btn"),
+                ) {
+                    Text(
+                        text = if (state.canDrawOverlays) "Overlay Permission Granted" else "Allow Draw Over Apps",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         onClick = onRequestPermissions,
@@ -272,7 +301,7 @@ fun SettingsScreen(
                     Icon(Icons.Default.Policy, contentDescription = null, tint = ReactorAmber, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(10.dp))
                     Text(
-                        text = "Personal Mode Active: Background microphone service, Accessibility screen control, direct calling/SMS, and full installed-app launching are enabled for personal sideloading. (Not eligible for Google Play Creator Program distribution.)",
+                        text = "Personal Mode Active: Background microphone service (with boot restart), Accessibility screen control & autonomous loop, Notification Reader, Room custom tool storage, direct calling/SMS, and full installed-app launching are enabled for personal sideloading. (Not eligible for Google Play Creator Program distribution.)",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

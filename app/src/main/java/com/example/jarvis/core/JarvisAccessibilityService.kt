@@ -1,6 +1,8 @@
 package com.example.jarvis.core
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.graphics.Path
 import android.os.Build
 import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
@@ -160,6 +162,42 @@ class JarvisAccessibilityService : AccessibilityService() {
             if (found != null) return found
         }
         return null
+    }
+
+    fun swipeScreen(direction: String): Result<String> = runCatching {
+        val dm = resources.displayMetrics
+        val w = dm.widthPixels.toFloat().coerceAtLeast(300f)
+        val h = dm.heightPixels.toFloat().coerceAtLeast(500f)
+        val cx = w * 0.5f
+        val cy = h * 0.5f
+        val path = Path()
+        when (direction.lowercase().trim()) {
+            "up" -> {
+                path.moveTo(cx, h * 0.72f)
+                path.lineTo(cx, h * 0.25f)
+            }
+            "down" -> {
+                path.moveTo(cx, h * 0.28f)
+                path.lineTo(cx, h * 0.75f)
+            }
+            "left" -> {
+                path.moveTo(w * 0.82f, cy)
+                path.lineTo(w * 0.18f, cy)
+            }
+            "right" -> {
+                path.moveTo(w * 0.18f, cy)
+                path.lineTo(w * 0.82f, cy)
+            }
+            else -> {
+                path.moveTo(cx, h * 0.72f)
+                path.lineTo(cx, h * 0.25f)
+            }
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 280L)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        val ok = dispatchGesture(gesture, null, null)
+        if (!ok) error("Android declined swipe gesture '$direction'.")
+        "Swiped $direction."
     }
 
     companion object {

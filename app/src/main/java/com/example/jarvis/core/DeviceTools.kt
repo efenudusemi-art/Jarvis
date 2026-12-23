@@ -9,13 +9,16 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.media.AudioManager
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
+import android.os.PowerManager
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.AlarmClock
+import android.provider.CalendarContract
 import android.provider.MediaStore
 import android.provider.Settings
 import android.telephony.SmsManager
@@ -91,6 +94,43 @@ class DeviceTools(private val context: Context) {
             Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
         ).orEmpty()
         return enabled.contains(context.packageName) && enabled.contains("JarvisAccessibilityService")
+    }
+
+    fun isNotificationListenerEnabled(): Boolean {
+        val enabled = Settings.Secure.getString(
+            context.contentResolver,
+            "enabled_notification_listeners"
+        ).orEmpty()
+        return enabled.contains(context.packageName) && enabled.contains("JarvisNotificationListenerService")
+    }
+
+    fun openNotificationListenerSettings() {
+        startExternal(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+    }
+
+    fun isIgnoringBatteryOptimizations(): Boolean {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
+        return pm.isIgnoringBatteryOptimizations(context.packageName)
+    }
+
+    fun requestBatteryOptimizationExemption() {
+        val intent = Intent(
+            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            Uri.parse("package:${context.packageName}")
+        )
+        runCatching { startExternal(intent) }
+            .onFailure { startExternal(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+    }
+
+    fun canDrawOverlays(): Boolean = Settings.canDrawOverlays(context)
+
+    fun openOverlaySettings() {
+        startExternal(
+            Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:${context.packageName}")
+            )
+        )
     }
 
     fun hasFlashlight(): Boolean = runCatching { resolveTorchId() != null }.getOrDefault(false)
@@ -239,6 +279,60 @@ class DeviceTools(private val context: Context) {
         val encoded = URLEncoder.encode(query.trim(), "UTF-8")
         startExternal(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=$encoded")))
         "YouTube search launched for '$query'."
+    }
+
+    fun webSearch(query: String): Result<String> = runCatching {
+        val encoded = URLEncoder.encode(query.trim(), "UTF-8")
+        startExternal(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=$encoded")))
+        "Web search opened for '$query'."
+    }
+
+    fun setAlarm(hour: Int, minute: Int, label: String): Result<String> = runCatching {
+        val safeHour = hour.coerceIn(0, 23)
+        val safeMin = minute.coerceIn(0, 59)
+        val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+            putExtra(AlarmClock.EXTRA_HOUR, safeHour)
+            putExtra(AlarmClock.EXTRA_MINUTES, safeMin)
+            putExtra(AlarmClock.EXTRA_MESSAGE, label.ifBlank { "Jarvis Alarm" })
+            putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+        }
+        startExternal(intent)
+        val formatted = String.format(Locale.US, "%02d:%02d", safeHour, safeMin)
+        "Alarm requested for $formatted (${label.ifBlank { "Jarvis Alarm" }})."
+    }
+
+    fun addCalendarEvent(title: String, startDelaySeconds: Int, description: String = ""): Result<String> = runCatching {
+        val startMs = System.currentTimeMillis() + (startDelaySeconds.coerceAtLeast(0) * 1000L)
+        val endMs = startMs + 3_600_000L
+        val intent = Intent(Intent.ACTION_INSERT).apply {
+            data = CalendarContract.Events.CONTENT_URI
+            putExtra(CalendarContract.Events.TITLE, title.ifBlank { "Jarvis Event" })
+            putExtra(CalendarContract.Events.DESCRIPTION, description)
+            putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, startMs)
+            putExtra(CalendarContract.EXTRA_EVENT_END_TIME, endMs)
+        }
+        startExternal(intent)
+        "Calendar event composer opened for '${title.ifBlank { "Jarvis Event" }}'."
+    }
+
+    fun setVolume(percent: Int): Result<String> = runCatching {
+        val audio = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            ?: error("Audio service unavailable.")
+        val clamped = percent.coerceIn(0, 100)
+        val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        val target = (max * clamped) / 100
+        audio.setStreamVolume(AudioManager.STREAM_MUSIC, target, AudioManager.FLAG_SHOW_UI)
+        "Media volume set to $clamped%."
+    }
+
+    fun openWifiSettings(): Result<String> = runCatching {
+        startExternal(Intent(Settings.ACTION_WIFI_SETTINGS))
+        "Wi-Fi settings opened."
+    }
+
+    fun openBluetoothSettings(): Result<String> = runCatching {
+        startExternal(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+        "Bluetooth settings opened."
     }
 
     fun openApp(name: String): Result<String> = runCatching {

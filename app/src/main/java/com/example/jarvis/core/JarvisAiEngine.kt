@@ -49,9 +49,16 @@ private val ALLOWED_ACTIONS = listOf(
     "open_url",
     "open_maps",
     "search_youtube",
+    "web_search",
     "open_app",
     "set_timer",
     "set_reminder",
+    "set_alarm",
+    "add_calendar_event",
+    "set_volume",
+    "open_wifi_settings",
+    "open_bluetooth_settings",
+    "read_notifications",
     "get_time_date",
     "calculate_math",
     "save_note",
@@ -72,7 +79,9 @@ private val ALLOWED_ACTIONS = listOf(
     "screen_read",
     "screen_tap_text",
     "screen_scroll",
+    "screen_swipe",
     "screen_type_text",
+    "screen_automate",
 )
 
 class JarvisAiEngine {
@@ -126,9 +135,16 @@ class JarvisAiEngine {
             - `open_url` (requiresConfirmation=true): open an https website.
             - `open_maps` (requiresConfirmation=true): launch Google Maps directions.
             - `search_youtube` (requiresConfirmation=true): launch YouTube search.
+            - `web_search`: launch a Google web search (`query`).
             - `open_app` (requiresConfirmation=true): open ANY installed app by name.
             - `set_timer`: countdown timer inside the app with notification (seconds + label).
             - `set_reminder`: scheduled reminder inside the app with notification (seconds from now + label).
+            - `set_alarm`: set a device alarm (`seconds` = total minutes since midnight, e.g. 7:30 AM = 450, 8:00 PM = 1200; `label` = alarm message).
+            - `add_calendar_event`: open Calendar event creator (`label` = title, `seconds` = start delay in seconds from now, `message` = description).
+            - `set_volume`: set media volume (`seconds` = percentage 0..100).
+            - `open_wifi_settings`: open Android Wi-Fi settings.
+            - `open_bluetooth_settings`: open Android Bluetooth settings.
+            - `read_notifications`: read recent phone notifications captured by Jarvis Notification Reader.
             - `get_time_date`: read the exact current device clock and date.
             - `calculate_math`: evaluate an exact expression using the local math engine.
             - `save_note`: save a note locally.
@@ -142,12 +158,15 @@ class JarvisAiEngine {
               - `screen_read`: read visible text and buttons on the current screen.
               - `screen_tap_text`: tap a button/link matching `query`.
               - `screen_scroll`: scroll the current screen (`label` = "up" or "down").
+              - `screen_swipe`: swipe gesture across screen (`label` = "up", "down", "left", or "right").
               - `screen_type_text`: enter `message` into the currently focused editable field.
+              - `screen_automate`: run a multi-step on-screen goal using a Gemini read->act loop (`query` = goal description). Always ask confirmation first if the goal could send a message, pay, delete, or install anything.
             - `propose_custom_tool` (requiresConfirmation=true): When the user asks for a calculation, converter, formatter, generator, or utility that NO built-in or saved custom tool covers, write a clean, self-contained JS-subset body using `let`/`const`, `if`/`else`, `Math.*`, strings, template literals, reading inputs from `input.<key>`, and ending with `return ...`. Do NOT use loops, fetch, window, document, eval, or imports. Provide `toolName`, `toolDescription`, `toolParametersHint`, `toolCode`, and realistic `toolInputsJson` sample inputs. Ask "Shall I install and run this, sir?" in `reply`.
             - `run_custom_tool`: Run a previously approved custom tool by matching `toolName` and passing `toolInputsJson`.
             - `none`: Ordinary conversation, jokes, knowledge questions, or when clarifying missing details.
             
-            You are running in the user's Personal Mode with full background wake-word service and Accessibility screen control support when enabled in Settings.
+            Safety rule: set `requiresConfirmation=true` before calls, SMS, payments, deleting, or installing anything.
+            You are running in the user's Personal Mode with full background wake-word service, boot restart, Notification Reader, Room custom tool storage, and Accessibility screen control support when enabled in Settings.
             """.trimIndent()
         )
     }
@@ -245,6 +264,44 @@ class JarvisAiEngine {
 
         if (rawJson.isBlank()) {
             throw IllegalStateException("Model returned an empty response.")
+        }
+        return parseDecision(rawJson)
+    }
+
+    suspend fun askNextScreenAction(
+        goal: String,
+        screenSummary: String,
+        previousSteps: List<String>,
+    ): JarvisAiDecision {
+        val historyBlock = if (previousSteps.isEmpty()) {
+            "None yet."
+        } else {
+            previousSteps.joinToString("\n") { "- $it" }
+        }
+        val prompt = """
+            [AUTONOMOUS SCREEN CONTROL STEP]
+            Goal: $goal
+            Steps already taken:
+            $historyBlock
+
+            Current Screen Text:
+            $screenSummary
+
+            Return EXACTLY ONE next action:
+            - `screen_tap_text` (query = exact visible text/label to tap)
+            - `screen_type_text` (message = text to type)
+            - `screen_scroll` (label = "up" or "down")
+            - `screen_swipe` (label = "up", "down", "left", or "right")
+            - `screen_back` or `screen_home`
+            - `none` ONLY when the goal is complete, impossible, or requires a dangerous irreversible confirmation (payment, deleting, calling, sending SMS, installing). Explain briefly in `reply`.
+        """.trimIndent()
+
+        val rawJson = runWithFallback { model ->
+            val response = model.generateContent(prompt)
+            response.text.orEmpty()
+        }
+        if (rawJson.isBlank()) {
+            return JarvisAiDecision(reply = "Screen automation stopped because no step was returned, sir.", action = "none")
         }
         return parseDecision(rawJson)
     }

@@ -49,7 +49,15 @@ import com.example.ui.theme.SuccessEmerald
 fun PermissionsScreen(
     micGranted: Boolean,
     notificationsGranted: Boolean,
+    accessibilityEnabled: Boolean,
+    notificationListenerEnabled: Boolean,
+    batteryOptimizedExempt: Boolean,
+    overlayGranted: Boolean,
     onRequestPermissions: () -> Unit,
+    onOpenAccessibilitySettings: () -> Unit,
+    onOpenNotificationListenerSettings: () -> Unit,
+    onRequestBatteryExemption: () -> Unit,
+    onOpenOverlaySettings: () -> Unit,
     onContinueTextMode: () -> Unit,
 ) {
     Column(
@@ -96,26 +104,46 @@ fun PermissionsScreen(
             PermissionRow(
                 icon = Icons.Default.Mic,
                 title = "Microphone & Background Listening",
-                description = "Push-to-talk and foreground service listening for \"Hey Jarvis\" even across other apps.",
+                description = "Push-to-talk and foreground service listening for \"Hey Jarvis\" with boot auto-restart.",
                 granted = micGranted,
             )
             PermissionRow(
                 icon = Icons.Default.NotificationsActive,
-                title = "Notifications & Calls/SMS",
-                description = "Timer/reminder alerts plus direct phone calls (CALL_PHONE) and SMS (SEND_SMS).",
+                title = "Notifications, Contacts, Calls & SMS",
+                description = "Timer/reminder alerts plus direct phone calls (CALL_PHONE), SMS (SEND_SMS), and contacts.",
                 granted = notificationsGranted,
-            )
-            PermissionRow(
-                icon = Icons.Default.Vibration,
-                title = "Torch, Haptics & Full App Launcher",
-                description = "Instant flashlight control, vibration patterns, battery status, and launching any installed app.",
-                granted = true,
             )
             PermissionRow(
                 icon = Icons.Default.Security,
                 title = "Screen Control (Accessibility)",
-                description = "Enable Jarvis Screen Control in Android Accessibility Settings to tap, scroll, read, type, and navigate.",
-                granted = true,
+                description = "Tap to open Android Accessibility Settings to read screens, swipe, scroll, tap, type & automate loops.",
+                granted = accessibilityEnabled,
+                onClick = onOpenAccessibilitySettings,
+            )
+            PermissionRow(
+                icon = Icons.Default.NotificationsActive,
+                title = "Notification Reader",
+                description = "Tap to allow Jarvis to read incoming phone notifications aloud when you ask.",
+                granted = notificationListenerEnabled,
+                onClick = onOpenNotificationListenerSettings,
+            )
+            PermissionRow(
+                icon = Icons.Default.Vibration,
+                title = "Battery Exemption & Overlay",
+                description = if (batteryOptimizedExempt && overlayGranted) {
+                    "Unrestricted background operation and overlay ready."
+                } else {
+                    "Tap to exempt Jarvis from battery killing so background listening stays active."
+                },
+                granted = batteryOptimizedExempt,
+                onClick = onRequestBatteryExemption,
+            )
+            PermissionRow(
+                icon = Icons.Default.Security,
+                title = "Draw Over Other Apps (Optional)",
+                description = "Tap to open overlay permission settings.",
+                granted = overlayGranted,
+                onClick = onOpenOverlaySettings,
             )
         }
 
@@ -155,13 +183,10 @@ private fun PermissionRow(
     title: String,
     description: String,
     granted: Boolean,
+    onClick: (() -> Unit)? = null,
 ) {
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = HudSurface.copy(alpha = 0.85f),
-        border = BorderStroke(1.dp, if (granted) SuccessEmerald.copy(alpha = 0.55f) else HudBorder),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
+    val border = BorderStroke(1.dp, if (granted) SuccessEmerald.copy(alpha = 0.55f) else HudBorder)
+    val content: @Composable () -> Unit = {
         Row(
             modifier = Modifier.padding(14.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -194,5 +219,21 @@ private fun PermissionRow(
                 )
             }
         }
+    }
+    if (onClick != null) {
+        Surface(
+            onClick = onClick,
+            shape = RoundedCornerShape(16.dp),
+            color = HudSurface.copy(alpha = 0.85f),
+            border = border,
+            modifier = Modifier.fillMaxWidth(),
+        ) { content() }
+    } else {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = HudSurface.copy(alpha = 0.85f),
+            border = border,
+            modifier = Modifier.fillMaxWidth(),
+        ) { content() }
     }
 }

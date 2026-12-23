@@ -22,8 +22,11 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.jarvis.data.CustomToolRepository
 import com.example.jarvis.data.JarvisAiDecision
+import com.example.jarvis.data.JarvisDatabase
 import com.example.jarvis.data.JarvisStorage
+import com.example.jarvis.data.SecureKeyStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -37,8 +40,11 @@ class JarvisBackgroundService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private lateinit var storage: JarvisStorage
+    private lateinit var secureKeys: SecureKeyStore
+    private lateinit var toolRepository: CustomToolRepository
     private lateinit var deviceTools: DeviceTools
     private val aiEngine = JarvisAiEngine()
+    private val restClient = GeminiRestClient()
 
     private var recognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
@@ -56,6 +62,8 @@ class JarvisBackgroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         storage = JarvisStorage(this)
+        secureKeys = SecureKeyStore(this)
+        toolRepository = CustomToolRepository(JarvisDatabase.getInstance(this).customToolDao())
         deviceTools = DeviceTools(this)
         createChannel()
         initTts()
@@ -209,6 +217,7 @@ class JarvisBackgroundService : Service() {
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, !awaitFollowUpCommand)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
             }
@@ -288,15 +297,31 @@ class JarvisBackgroundService : Service() {
         updateNotification("Processing: \"$command\"")
         serviceScope.launch {
             try {
-                val decision = aiEngine.askJarvis(
-                    userPrompt = command,
-                    chatHistory = emptyList(),
-                    timeDateNow = deviceTools.getTimeAndDate(),
-                    battery = deviceTools.getBatteryStatus(),
-                    torchOn = deviceTools.isTorchOn,
-                    noteCount = storage.loadNotes().size,
-                    customTools = storage.loadCustomTools(),
-                )
+                val roomTools = toolRepository.getAllOnce().ifEmpty { storage.loadCustomTools() }
+                val customKey = secureKeys.getApiKey()
+                val decision = if (customKey.isNotBlank()) {
+                    restClient.askJarvis(
+                        apiKey = customKey,
+                        modelId = secureKeys.getModelId(),
+                        userPrompt = command,
+                        historyPairs = emptyList(),
+                        timeDateNow = deviceTools.getTimeAndDate(),
+                        battery = deviceTools.getBatteryStatus(),
+                        torchOn = deviceTools.isTorchOn,
+                        noteCount = storage.loadNotes().size,
+                        customTools = roomTools,
+                    )
+                } else {
+                    aiEngine.askJarvis(
+                        userPrompt = command,
+                        chatHistory = emptyList(),
+                        timeDateNow = deviceTools.getTimeAndDate(),
+                        battery = deviceTools.getBatteryStatus(),
+                        torchOn = deviceTools.isTorchOn,
+                        noteCount = storage.loadNotes().size,
+                        customTools = roomTools,
+                    )
+                }
                 val outcome = executeBackgroundDecision(decision)
                 JarvisRuntimeBridge.emitBackgroundEvent(
                     BackgroundEvent(
@@ -329,6 +354,7 @@ class JarvisBackgroundService : Service() {
             "screen_read" -> acc?.readScreenSummary() ?: noAccError()
             "screen_tap_text" -> acc?.tapByText(d.query.ifBlank { d.label }) ?: noAccError()
             "screen_scroll" -> acc?.scrollScreen(d.label.ifBlank { "down" }) ?: noAccError()
+            "screen_swipe" -> acc?.swipeScreen(d.label.ifBlank { "up" }) ?: noAccError()
             "screen_type_text" -> acc?.typeText(d.message.ifBlank { d.query }) ?: noAccError()
             else -> null
         }
@@ -386,6 +412,35 @@ class JarvisBackgroundService : Service() {
             "search_youtube" -> deviceTools.searchYouTube(d.query).fold(
                 onSuccess = { d.reply to "BG · youtube" },
                 onFailure = { "YouTube failed: ${it.localizedMessage}" to "BG · ERROR" },
+            )
+            "web_search" -> deviceTools.webSearch(d.query).fold(
+                onSuccess = { d.reply to "BG · web" },
+                onFailure = { "Search failed: ${it.localizedMessage}" to "BG · ERROR" },
+            )
+            "read_notifications" -> JarvisRuntimeBridge.formatNotificationsSummary() to "BG · notifications"
+            "set_volume" -> deviceTools.setVolume(d.seconds.coerceIn(0, 100)).fold(
+                onSuccess = { "$it ${d.reply}" to "BG · volume" },
+                onFailure = { "Volume failed: ${it.localizedMessage}" to "BG · ERROR" },
+            )
+            "open_wifi_settings" -> deviceTools.openWifiSettings().fold(
+                onSuccess = { d.reply to "BG · wifi" },
+                onFailure = { "Wi-Fi settings failed: ${it.localizedMessage}" to "BG · ERROR" },
+            )
+            "open_bluetooth_settings" -> deviceTools.openBluetoothSettings().fold(
+                onSuccess = { d.reply to "BG · bluetooth" },
+                onFailure = { "Bluetooth settings failed: ${it.localizedMessage}" to "BG · ERROR" },
+            )
+            "set_alarm" -> {
+                val hour = (d.seconds / 60).coerceIn(0, 23)
+                val min = (d.seconds % 60).coerceIn(0, 59)
+                deviceTools.setAlarm(hour, min, d.label).fold(
+                    onSuccess = { "$it ${d.reply}" to "BG · alarm" },
+                    onFailure = { "Alarm failed: ${it.localizedMessage}" to "BG · ERROR" },
+                )
+            }
+            "add_calendar_event" -> deviceTools.addCalendarEvent(d.label, d.seconds, d.message).fold(
+                onSuccess = { "$it ${d.reply}" to "BG · calendar" },
+                onFailure = { "Calendar failed: ${it.localizedMessage}" to "BG · ERROR" },
             )
             else -> d.reply to "BG · VOICE"
         }

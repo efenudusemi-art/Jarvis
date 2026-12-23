@@ -113,9 +113,16 @@ class GeminiRestClient {
         addDecl("open_url", "Open a website URL.", mapOf("url" to ("STRING" to "Full https URL")), listOf("url"))
         addDecl("open_maps", "Open Google Maps directions.", mapOf("destination" to ("STRING" to "Place or address")), listOf("destination"))
         addDecl("search_youtube", "Search YouTube.", mapOf("query" to ("STRING" to "Search query")), listOf("query"))
+        addDecl("web_search", "Search Google in the browser.", mapOf("query" to ("STRING" to "Search query")), listOf("query"))
         addDecl("open_app", "Launch any installed app by name.", mapOf("appName" to ("STRING" to "App display name")), listOf("appName"))
         addDecl("set_timer", "Start a countdown timer.", mapOf("seconds" to ("INTEGER" to "Seconds"), "label" to ("STRING" to "Label")), listOf("seconds"))
         addDecl("set_reminder", "Schedule a reminder.", mapOf("seconds" to ("INTEGER" to "Delay in seconds"), "label" to ("STRING" to "Reminder text")), listOf("seconds", "label"))
+        addDecl("set_alarm", "Set a device alarm. Pass seconds = total minutes since midnight (e.g. 7:30 AM = 450).", mapOf("seconds" to ("INTEGER" to "Minutes since midnight"), "label" to ("STRING" to "Alarm label")), listOf("seconds"))
+        addDecl("add_calendar_event", "Create a calendar event.", mapOf("label" to ("STRING" to "Event title"), "seconds" to ("INTEGER" to "Start delay in seconds from now"), "message" to ("STRING" to "Description")), listOf("label"))
+        addDecl("set_volume", "Set media volume percentage 0 to 100.", mapOf("seconds" to ("INTEGER" to "Volume percent 0-100")), listOf("seconds"))
+        addDecl("open_wifi_settings", "Open Wi-Fi settings.")
+        addDecl("open_bluetooth_settings", "Open Bluetooth settings.")
+        addDecl("read_notifications", "Read recent phone notifications.")
         addDecl("get_time_date", "Get current time and date.")
         addDecl("calculate_math", "Evaluate a math expression.", mapOf("expression" to ("STRING" to "Math expression")), listOf("expression"))
         addDecl("save_note", "Save a note.", mapOf("noteText" to ("STRING" to "Note body")), listOf("noteText"))
@@ -134,7 +141,9 @@ class GeminiRestClient {
         addDecl("screen_read", "Read visible text on current screen.")
         addDecl("screen_tap_text", "Tap a button or text on screen.", mapOf("query" to ("STRING" to "Visible label to tap")), listOf("query"))
         addDecl("screen_scroll", "Scroll screen up or down.", mapOf("label" to ("STRING" to "up or down")), listOf("label"))
+        addDecl("screen_swipe", "Swipe screen up, down, left, or right.", mapOf("label" to ("STRING" to "up, down, left, or right")), listOf("label"))
         addDecl("screen_type_text", "Type text into the focused input field.", mapOf("message" to ("STRING" to "Text to type")), listOf("message"))
+        addDecl("screen_automate", "Run a step-by-step Accessibility loop to complete a screen goal.", mapOf("query" to ("STRING" to "Goal to accomplish on screen")), listOf("query"))
         addDecl(
             "propose_custom_tool",
             "Draft a new sandboxed JS-subset tool when no built-in tool fits.",
@@ -212,4 +221,28 @@ class GeminiRestClient {
             toolInputsJson = args.optString("toolInputsJson", "{}"),
         )
     }
+
+    suspend fun askNextScreenAction(
+        apiKey: String,
+        modelId: String,
+        goal: String,
+        screenSummary: String,
+        previousSteps: List<String>,
+    ): JarvisAiDecision = askJarvis(
+        apiKey = apiKey,
+        modelId = modelId,
+        userPrompt = buildString {
+            appendLine("[AUTONOMOUS SCREEN CONTROL STEP]")
+            appendLine("Goal: $goal")
+            appendLine("Previous steps: ${previousSteps.ifEmpty { listOf("None") }.joinToString(" | ")}")
+            appendLine("Screen text:\n$screenSummary")
+            appendLine("Call EXACTLY ONE screen tool (screen_tap_text, screen_type_text, screen_scroll, screen_swipe, screen_back, screen_home), OR respond with plain text only when done or blocked by an irreversible action.")
+        },
+        historyPairs = emptyList(),
+        timeDateNow = "",
+        battery = BatteryTelemetry(),
+        torchOn = false,
+        noteCount = 0,
+        customTools = emptyList(),
+    )
 }

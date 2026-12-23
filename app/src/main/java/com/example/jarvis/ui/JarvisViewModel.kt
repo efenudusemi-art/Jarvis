@@ -17,7 +17,9 @@ import com.example.jarvis.data.BatteryTelemetry
 import com.example.jarvis.data.ChatMessage
 import com.example.jarvis.data.ChatRole
 import com.example.jarvis.data.CustomTool
+import com.example.jarvis.data.CustomToolRepository
 import com.example.jarvis.data.JarvisAiDecision
+import com.example.jarvis.data.JarvisDatabase
 import com.example.jarvis.data.JarvisNote
 import com.example.jarvis.data.JarvisReminder
 import com.example.jarvis.data.JarvisSettings
@@ -33,6 +35,7 @@ import com.example.jarvis.data.SystemsSubTab
 import com.google.firebase.ai.type.Content
 import com.google.firebase.ai.type.content
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -64,7 +67,11 @@ data class JarvisUiState(
     val hasCallPermission: Boolean = false,
     val hasSmsPermission: Boolean = false,
     val isAccessibilityEnabled: Boolean = false,
+    val isNotificationListenerEnabled: Boolean = false,
+    val isIgnoringBatteryOptimizations: Boolean = false,
+    val canDrawOverlays: Boolean = false,
     val isBackgroundServiceRunning: Boolean = false,
+    val isScreenAutomationRunning: Boolean = false,
     val backgroundStatusText: String = "Idle",
     val hasFlashlightHardware: Boolean = false,
     val hasCustomApiKey: Boolean = false,
@@ -79,6 +86,7 @@ data class JarvisUiState(
 class JarvisViewModel(application: Application) : AndroidViewModel(application) {
     private val storage = JarvisStorage(application)
     private val secureKeys = SecureKeyStore(application)
+    private val toolRepository = CustomToolRepository(JarvisDatabase.getInstance(application).customToolDao())
     val deviceTools = DeviceTools(application)
     private val aiEngine = JarvisAiEngine()
     private val restClient = GeminiRestClient()
@@ -92,6 +100,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private var isListeningActive = false
     private var isWakeStandbyActive = false
     private var isSpeakingActive = false
+    private var screenLoopJob: Job? = null
 
     val voiceController: VoiceController = VoiceController(
         context = application,
@@ -158,10 +167,19 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 hasCallPermission = deviceTools.hasCallPhonePermission(),
                 hasSmsPermission = deviceTools.hasSendSmsPermission(),
                 isAccessibilityEnabled = deviceTools.isAccessibilityEnabled(),
+                isNotificationListenerEnabled = deviceTools.isNotificationListenerEnabled(),
+                isIgnoringBatteryOptimizations = deviceTools.isIgnoringBatteryOptimizations(),
+                canDrawOverlays = deviceTools.canDrawOverlays(),
                 hasFlashlightHardware = deviceTools.hasFlashlight(),
                 hasCustomApiKey = secureKeys.getApiKey().isNotBlank(),
                 customModelId = secureKeys.getModelId(),
             )
+        }
+        viewModelScope.launch {
+            toolRepository.migrateIfEmpty(loadedTools)
+            toolRepository.allTools.collect { dbTools ->
+                _uiState.update { it.copy(customTools = dbTools) }
+            }
         }
         voiceController.updateSettings(loadedSettings, deviceTools.hasRecordAudioPermission())
         observeRuntimeBridge()
@@ -172,6 +190,13 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             JarvisRuntimeBridge.accessibilityActive.collect { active ->
                 _uiState.update { it.copy(isAccessibilityEnabled = active || deviceTools.isAccessibilityEnabled()) }
+            }
+        }
+        viewModelScope.launch {
+            JarvisRuntimeBridge.notificationListenerActive.collect { active ->
+                _uiState.update {
+                    it.copy(isNotificationListenerEnabled = active || deviceTools.isNotificationListenerEnabled())
+                }
             }
         }
         viewModelScope.launch {
@@ -284,6 +309,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 hasCallPermission = deviceTools.hasCallPhonePermission(),
                 hasSmsPermission = deviceTools.hasSendSmsPermission(),
                 isAccessibilityEnabled = deviceTools.isAccessibilityEnabled(),
+                isNotificationListenerEnabled = deviceTools.isNotificationListenerEnabled(),
+                isIgnoringBatteryOptimizations = deviceTools.isIgnoringBatteryOptimizations(),
+                canDrawOverlays = deviceTools.canDrawOverlays(),
                 hasFlashlightHardware = deviceTools.hasFlashlight(),
             )
         }
@@ -334,6 +362,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun getStoredApiKey(): String = secureKeys.getApiKey()
 
     fun stopEverything() {
+        screenLoopJob?.cancel()
+        screenLoopJob = null
         voiceController.stopSpeaking()
         if (_uiState.value.isBackgroundServiceRunning) {
             JarvisBackgroundService.stop(getApplication())
@@ -347,6 +377,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { state ->
             state.copy(
                 isBusy = false,
+                isScreenAutomationRunning = false,
                 partialTranscript = "",
                 orbMode = OrbMode.IDLE,
                 messages = state.messages.map { msg ->
@@ -356,15 +387,30 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                         ?.copy(status = PendingActionStatus.CANCELLED) ?: msg.proposedTool
                     msg.copy(pendingAction = updatedAction, proposedTool = updatedTool)
                 },
-                bannerMessage = "Emergency stop engaged — listening, speech, and pending actions halted.",
+                bannerMessage = "Emergency stop engaged — listening, screen loop, speech, and pending actions halted.",
             )
         }
-        appendMessage(ChatRole.SYSTEM, "STOP EVERYTHING executed. All active voice & pending actions halted.", toolBadge = "EMERGENCY STOP")
+        appendMessage(ChatRole.SYSTEM, "STOP EVERYTHING executed. All active voice, automation loops & pending actions halted.", toolBadge = "EMERGENCY STOP")
     }
 
     fun openAccessibilitySettings() {
         runCatching { deviceTools.openAccessibilitySettings() }
             .onFailure { _uiState.update { s -> s.copy(bannerMessage = "Could not open Accessibility Settings.") } }
+    }
+
+    fun openNotificationListenerSettings() {
+        runCatching { deviceTools.openNotificationListenerSettings() }
+            .onFailure { _uiState.update { s -> s.copy(bannerMessage = "Could not open Notification Access settings.") } }
+    }
+
+    fun requestBatteryOptimizationExemption() {
+        runCatching { deviceTools.requestBatteryOptimizationExemption() }
+            .onFailure { _uiState.update { s -> s.copy(bannerMessage = "Could not open Battery Optimization settings.") } }
+    }
+
+    fun openOverlaySettings() {
+        runCatching { deviceTools.openOverlaySettings() }
+            .onFailure { _uiState.update { s -> s.copy(bannerMessage = "Could not open Overlay settings.") } }
     }
 
     fun completeOnboarding(enableWakeWord: Boolean = false) {
@@ -402,6 +448,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 hasCallPermission = deviceTools.hasCallPhonePermission(),
                 hasSmsPermission = deviceTools.hasSendSmsPermission(),
                 isAccessibilityEnabled = deviceTools.isAccessibilityEnabled(),
+                isNotificationListenerEnabled = deviceTools.isNotificationListenerEnabled(),
+                isIgnoringBatteryOptimizations = deviceTools.isIgnoringBatteryOptimizations(),
+                canDrawOverlays = deviceTools.canDrawOverlays(),
             )
         }
         if (foreground && _uiState.value.isBackgroundServiceRunning) {
@@ -631,9 +680,51 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     respondAndSpeak("Sandbox error in '${tool.name}': ${err.localizedMessage}", "CUSTOM · ERROR", isError = true)
                 }
             }
+            "web_search" -> {
+                deviceTools.webSearch(d.query).fold(
+                    onSuccess = { respondAndSpeak("${d.reply}\n$it", "TOOL · web_search") },
+                    onFailure = { respondAndSpeak("Search error: ${it.localizedMessage}", "TOOL · ERROR", isError = true) },
+                )
+            }
+            "set_alarm" -> {
+                val hour = (d.seconds / 60).coerceIn(0, 23)
+                val min = (d.seconds % 60).coerceIn(0, 59)
+                deviceTools.setAlarm(hour, min, d.label).fold(
+                    onSuccess = { respondAndSpeak("${d.reply}\n$it", "TOOL · alarm") },
+                    onFailure = { respondAndSpeak("Alarm error: ${it.localizedMessage}", "TOOL · ERROR", isError = true) },
+                )
+            }
+            "add_calendar_event" -> {
+                deviceTools.addCalendarEvent(d.label, d.seconds, d.message).fold(
+                    onSuccess = { respondAndSpeak("${d.reply}\n$it", "TOOL · calendar") },
+                    onFailure = { respondAndSpeak("Calendar error: ${it.localizedMessage}", "TOOL · ERROR", isError = true) },
+                )
+            }
+            "set_volume" -> {
+                deviceTools.setVolume(d.seconds.coerceIn(0, 100)).fold(
+                    onSuccess = { respondAndSpeak("${d.reply}\n$it", "TOOL · volume") },
+                    onFailure = { respondAndSpeak("Volume error: ${it.localizedMessage}", "TOOL · ERROR", isError = true) },
+                )
+            }
+            "open_wifi_settings" -> {
+                deviceTools.openWifiSettings().fold(
+                    onSuccess = { respondAndSpeak(d.reply, "TOOL · wifi") },
+                    onFailure = { respondAndSpeak("Wi-Fi settings error: ${it.localizedMessage}", "TOOL · ERROR", isError = true) },
+                )
+            }
+            "open_bluetooth_settings" -> {
+                deviceTools.openBluetoothSettings().fold(
+                    onSuccess = { respondAndSpeak(d.reply, "TOOL · bluetooth") },
+                    onFailure = { respondAndSpeak("Bluetooth settings error: ${it.localizedMessage}", "TOOL · ERROR", isError = true) },
+                )
+            }
+            "read_notifications" -> {
+                val summary = JarvisRuntimeBridge.formatNotificationsSummary()
+                respondAndSpeak("${d.reply}\n$summary", "TOOL · notifications")
+            }
             "screen_back", "screen_home", "screen_recents", "screen_notifications",
             "screen_quick_settings", "screen_screenshot", "screen_lock",
-            "screen_read", "screen_tap_text", "screen_scroll", "screen_type_text" -> {
+            "screen_read", "screen_tap_text", "screen_scroll", "screen_swipe", "screen_type_text" -> {
                 if (!_uiState.value.settings.screenControlEnabled) {
                     respondAndSpeak(
                         "Screen control is currently toggled off in Settings, sir.",
@@ -661,6 +752,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     "screen_read" -> acc.readScreenSummary()
                     "screen_tap_text" -> acc.tapByText(d.query.ifBlank { d.label })
                     "screen_scroll" -> acc.scrollScreen(d.label.ifBlank { "down" })
+                    "screen_swipe" -> acc.swipeScreen(d.label.ifBlank { "up" })
                     else -> acc.typeText(d.message.ifBlank { d.query })
                 }
                 res.onSuccess { msg ->
@@ -669,7 +761,89 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     respondAndSpeak("Screen control error: ${err.localizedMessage}", "SCREEN · ERROR", isError = true)
                 }
             }
+            "screen_automate" -> {
+                val goal = d.query.ifBlank { d.label }.trim()
+                if (goal.isEmpty()) {
+                    respondAndSpeak("Please specify a screen goal to automate, sir.", "SCREEN LOOP", isError = true)
+                    return
+                }
+                if (!_uiState.value.settings.screenControlEnabled) {
+                    respondAndSpeak("Screen control is toggled off in Settings, sir.", "SCREEN · PAUSED")
+                    return
+                }
+                if (JarvisAccessibilityService.instance == null) {
+                    respondAndSpeak("Enable Jarvis Screen Control in Android Accessibility Settings first, sir.", "SCREEN · DISABLED", isError = true)
+                    return
+                }
+                respondAndSpeak(d.reply.ifBlank { "Starting autonomous screen loop for: $goal" }, "SCREEN LOOP · START")
+                startScreenAutomationLoop(goal)
+            }
             else -> respondAndSpeak(d.reply, null)
+        }
+    }
+
+    private fun startScreenAutomationLoop(goal: String, maxSteps: Int = 8) {
+        screenLoopJob?.cancel()
+        screenLoopJob = viewModelScope.launch {
+            _uiState.update { it.copy(isScreenAutomationRunning = true) }
+            val steps = mutableListOf<String>()
+            try {
+                for (step in 1..maxSteps) {
+                    if (!_uiState.value.settings.screenControlEnabled) {
+                        appendMessage(ChatRole.SYSTEM, "Screen loop paused: Screen Control toggled off.", toolBadge = "SCREEN LOOP")
+                        break
+                    }
+                    val acc = JarvisAccessibilityService.instance
+                    if (acc == null) {
+                        appendMessage(ChatRole.JARVIS, "Screen Control service disconnected, sir.", toolBadge = "SCREEN LOOP", isError = true)
+                        break
+                    }
+                    val summary = acc.readScreenSummary(maxItems = 35).getOrElse { "Screen unreadable: ${it.localizedMessage}" }
+                    val customKey = secureKeys.getApiKey()
+                    val next = if (customKey.isNotBlank()) {
+                        restClient.askNextScreenAction(
+                            apiKey = customKey,
+                            modelId = secureKeys.getModelId(),
+                            goal = goal,
+                            screenSummary = summary,
+                            previousSteps = steps.toList(),
+                        )
+                    } else {
+                        aiEngine.askNextScreenAction(
+                            goal = goal,
+                            screenSummary = summary,
+                            previousSteps = steps.toList(),
+                        )
+                    }
+
+                    if (next.action == "none") {
+                        respondAndSpeak(next.reply.ifBlank { "Screen task complete, sir." }, "SCREEN LOOP · DONE")
+                        break
+                    }
+
+                    val actionRes = when (next.action) {
+                        "screen_tap_text" -> acc.tapByText(next.query.ifBlank { next.label })
+                        "screen_type_text" -> acc.typeText(next.message.ifBlank { next.query })
+                        "screen_scroll" -> acc.scrollScreen(next.label.ifBlank { "down" })
+                        "screen_swipe" -> acc.swipeScreen(next.label.ifBlank { "up" })
+                        "screen_back" -> acc.goBack()
+                        "screen_home" -> acc.goHome()
+                        else -> Result.failure(IllegalStateException("Stopped before unapproved action '${next.action}'."))
+                    }
+                    val note = actionRes.fold(
+                        onSuccess = { "Step $step/${maxSteps}: $it" },
+                        onFailure = { "Step $step/${maxSteps} failed: ${it.localizedMessage}" },
+                    )
+                    steps.add(note)
+                    appendMessage(ChatRole.SYSTEM, note, toolBadge = "SCREEN · ${next.action}")
+                    if (actionRes.isFailure) break
+                    delay(1_000L)
+                }
+            } catch (_: CancellationException) {
+                appendMessage(ChatRole.SYSTEM, "Screen automation stopped by user.", toolBadge = "SCREEN LOOP · STOPPED")
+            } finally {
+                _uiState.update { it.copy(isScreenAutomationRunning = false) }
+            }
         }
     }
 
@@ -811,11 +985,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         val updatedTools = _uiState.value.customTools
             .filterNot { it.name.equals(savedTool.name, ignoreCase = true) } + savedTool
         storage.saveCustomTools(updatedTools)
+        viewModelScope.launch { toolRepository.saveTool(savedTool) }
 
         val testRun = SafeScriptSandbox.execute(savedTool.code, proposed.sampleInputJson)
         val outcome = testRun.fold(
-            onSuccess = { "Tool '${savedTool.name}' approved & registered. Sample run result: $it" },
-            onFailure = { "Tool '${savedTool.name}' saved, though sample run reported: ${it.localizedMessage}" },
+            onSuccess = { "Tool '${savedTool.name}' approved & saved to Room DB. Sample run result: $it" },
+            onFailure = { "Tool '${savedTool.name}' saved to Room DB, though sample run reported: ${it.localizedMessage}" },
         )
 
         _uiState.update { state ->
@@ -909,16 +1084,20 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun toggleCustomTool(toolId: String) {
+        val target = _uiState.value.customTools.firstOrNull { it.id == toolId } ?: return
+        val nextEnabled = !target.enabled
         val updated = _uiState.value.customTools.map {
-            if (it.id == toolId) it.copy(enabled = !it.enabled) else it
+            if (it.id == toolId) it.copy(enabled = nextEnabled) else it
         }
         storage.saveCustomTools(updated)
+        viewModelScope.launch { toolRepository.setEnabled(toolId, nextEnabled) }
         _uiState.update { it.copy(customTools = updated) }
     }
 
     fun deleteCustomTool(toolId: String) {
         val updated = _uiState.value.customTools.filterNot { it.id == toolId }
         storage.saveCustomTools(updated)
+        viewModelScope.launch { toolRepository.delete(toolId) }
         _uiState.update { it.copy(customTools = updated) }
     }
 

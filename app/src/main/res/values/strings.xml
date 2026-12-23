@@ -33,5 +33,6 @@
     <string name="bg_channel_name">Jarvis Background Listening</string>
     <string name="bg_channel_desc">Persistent notification while Jarvis listens for Hey Jarvis in the background</string>
     <string name="accessibility_service_label">Jarvis Screen Control</string>
-    <string name="accessibility_service_description">Allows Jarvis to perform back/home/recents actions, read visible screen text, scroll, tap buttons by name, and type text when you ask by voice.</string>
+    <string name="accessibility_service_description">Allows Jarvis to perform back/home/recents actions, read visible screen text, swipe, scroll, tap buttons by name, and type text when you ask by voice.</string>
+    <string name="notification_listener_label">Jarvis Notification Reader</string>
 </resources>

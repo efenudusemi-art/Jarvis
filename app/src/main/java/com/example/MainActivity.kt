@@ -96,6 +96,7 @@ private fun JarvisAppRoot(viewModel: JarvisViewModel = viewModel()) {
     val launchPermissionFlow = {
         val perms = buildList {
             add(Manifest.permission.RECORD_AUDIO)
+            add(Manifest.permission.READ_CONTACTS)
             add(Manifest.permission.CALL_PHONE)
             add(Manifest.permission.SEND_SMS)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -128,7 +129,15 @@ private fun JarvisAppRoot(viewModel: JarvisViewModel = viewModel()) {
         PermissionsScreen(
             micGranted = state.hasMicPermission,
             notificationsGranted = state.hasNotificationPermission,
+            accessibilityEnabled = state.isAccessibilityEnabled,
+            notificationListenerEnabled = state.isNotificationListenerEnabled,
+            batteryOptimizedExempt = state.isIgnoringBatteryOptimizations,
+            overlayGranted = state.canDrawOverlays,
             onRequestPermissions = launchPermissionFlow,
+            onOpenAccessibilitySettings = viewModel::openAccessibilitySettings,
+            onOpenNotificationListenerSettings = viewModel::openNotificationListenerSettings,
+            onRequestBatteryExemption = viewModel::requestBatteryOptimizationExemption,
+            onOpenOverlaySettings = viewModel::openOverlaySettings,
             onContinueTextMode = { viewModel.completeOnboarding(enableWakeWord = false) },
         )
         return
@@ -285,6 +294,9 @@ private fun JarvisTabContent(
             onUpdateSettings = viewModel::updateSettings,
             onToggleBackgroundListening = viewModel::toggleBackgroundListening,
             onOpenAccessibilitySettings = viewModel::openAccessibilitySettings,
+            onOpenNotificationListenerSettings = viewModel::openNotificationListenerSettings,
+            onRequestBatteryExemption = viewModel::requestBatteryOptimizationExemption,
+            onOpenOverlaySettings = viewModel::openOverlaySettings,
             onRequestPermissions = onRequestPermissions,
             onReplayOnboarding = viewModel::replayOnboarding,
             onClearChat = viewModel::clearConversation,

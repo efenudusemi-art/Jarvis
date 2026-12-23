@@ -7,9 +7,10 @@ import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 
 class SecureKeyStore(context: Context) {
-    private val prefs: SharedPreferences = createEncryptedPrefs(context)
+    private val appContext = context.applicationContext
+    private val prefs: SharedPreferences? by lazy { createEncryptedPrefs(appContext) }
 
-    private fun createEncryptedPrefs(context: Context): SharedPreferences = runCatching {
+    private fun createEncryptedPrefs(context: Context): SharedPreferences? = runCatching {
         val masterKey = MasterKey.Builder(context)
             .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
             .build()
@@ -22,24 +23,35 @@ class SecureKeyStore(context: Context) {
         )
     }.getOrElse { err ->
         Log.w(TAG, "EncryptedSharedPreferences fallback to private prefs", err)
-        context.getSharedPreferences("${FILE_NAME}_fallback", Context.MODE_PRIVATE)
+        runCatching {
+            context.getSharedPreferences("${FILE_NAME}_fallback", Context.MODE_PRIVATE)
+        }.getOrNull()
     }
 
-    fun getApiKey(): String = prefs.getString(KEY_GEMINI_API_KEY, "").orEmpty().trim()
+    fun getApiKey(): String = runCatching {
+        prefs?.getString(KEY_GEMINI_API_KEY, "").orEmpty().trim()
+    }.getOrDefault("")
 
     fun setApiKey(key: String) {
-        prefs.edit().putString(KEY_GEMINI_API_KEY, key.trim()).apply()
+        runCatching {
+            prefs?.edit()?.putString(KEY_GEMINI_API_KEY, key.trim())?.apply()
+        }
     }
 
     fun clearApiKey() {
-        prefs.edit().remove(KEY_GEMINI_API_KEY).apply()
+        runCatching {
+            prefs?.edit()?.remove(KEY_GEMINI_API_KEY)?.apply()
+        }
     }
 
-    fun getModelId(): String =
-        prefs.getString(KEY_GEMINI_MODEL, DEFAULT_MODEL).orEmpty().trim().ifBlank { DEFAULT_MODEL }
+    fun getModelId(): String = runCatching {
+        prefs?.getString(KEY_GEMINI_MODEL, DEFAULT_MODEL).orEmpty().trim().ifBlank { DEFAULT_MODEL }
+    }.getOrDefault(DEFAULT_MODEL)
 
     fun setModelId(model: String) {
-        prefs.edit().putString(KEY_GEMINI_MODEL, model.trim().ifBlank { DEFAULT_MODEL }).apply()
+        runCatching {
+            prefs?.edit()?.putString(KEY_GEMINI_MODEL, model.trim().ifBlank { DEFAULT_MODEL })?.apply()
+        }
     }
 
     companion object {

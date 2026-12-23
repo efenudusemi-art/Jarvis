@@ -44,6 +44,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -91,10 +92,11 @@ data class JarvisUiState(
 class JarvisViewModel(application: Application) : AndroidViewModel(application) {
     private val storage = JarvisStorage(application)
     private val secureKeys = SecureKeyStore(application)
-    private val toolRepository = CustomToolRepository(JarvisDatabase.getInstance(application).customToolDao())
+    @Volatile
+    private var toolRepository: CustomToolRepository? = null
     val deviceTools = DeviceTools(application)
-    private val aiEngine = JarvisAiEngine()
-    private val restClient = GeminiRestClient()
+    private val aiEngine by lazy { JarvisAiEngine() }
+    private val restClient by lazy { GeminiRestClient() }
 
     private val _uiState = MutableStateFlow(JarvisUiState())
     val uiState: StateFlow<JarvisUiState> = _uiState.asStateFlow()
@@ -139,11 +141,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     )
 
     init {
-        val loadedSettings = storage.loadSettings()
-        val loadedNotes = storage.loadNotes()
-        val loadedTools = storage.loadCustomTools()
-        val loadedReminders = storage.loadReminders()
-        val loadedMessages = storage.loadChatHistory().ifEmpty {
+        val loadedSettings = runCatching { storage.loadSettings() }.getOrDefault(JarvisSettings())
+        val loadedNotes = runCatching { storage.loadNotes() }.getOrDefault(emptyList())
+        val loadedTools = runCatching { storage.loadCustomTools() }.getOrDefault(emptyList())
+        val loadedReminders = runCatching { storage.loadReminders() }.getOrDefault(emptyList())
+        val loadedMessages = runCatching { storage.loadChatHistory() }.getOrDefault(emptyList()).ifEmpty {
             listOf(
                 ChatMessage(
                     id = UUID.randomUUID().toString(),
@@ -154,8 +156,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
         loadedMessages.takeLast(10).forEach { msg ->
-            if (msg.role == ChatRole.USER) geminiHistory.add(content("user") { text(msg.text) })
-            if (msg.role == ChatRole.JARVIS) geminiHistory.add(content("model") { text(msg.text) })
+            runCatching {
+                if (msg.role == ChatRole.USER) {
+                    geminiHistory.add(content("user") { text(msg.text) })
+                    restHistory.add("user" to msg.text)
+                }
+                if (msg.role == ChatRole.JARVIS) {
+                    geminiHistory.add(content("model") { text(msg.text) })
+                    restHistory.add("model" to msg.text)
+                }
+            }
         }
 
         _uiState.update {
@@ -176,18 +186,36 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 isIgnoringBatteryOptimizations = deviceTools.isIgnoringBatteryOptimizations(),
                 canDrawOverlays = deviceTools.canDrawOverlays(),
                 hasFlashlightHardware = deviceTools.hasFlashlight(),
-                hasCustomApiKey = secureKeys.getApiKey().isNotBlank(),
-                customModelId = secureKeys.getModelId(),
                 lastCrashReport = CrashReporter.getLastCrash(application),
             )
         }
+
+        // Load encrypted credentials and Room database off the main thread so startup never blocks or crashes.
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching { toolRepository.migrateIfEmpty(loadedTools) }
-            toolRepository.allTools.collect { dbTools ->
-                _uiState.update { it.copy(customTools = dbTools) }
-            }
+            val hasKey = runCatching { secureKeys.getApiKey().isNotBlank() }.getOrDefault(false)
+            val modelId = runCatching { secureKeys.getModelId() }.getOrDefault(SecureKeyStore.DEFAULT_MODEL)
+            _uiState.update { it.copy(hasCustomApiKey = hasKey, customModelId = modelId) }
+
+            val repo = runCatching {
+                CustomToolRepository(JarvisDatabase.getInstance(application).customToolDao())
+            }.onFailure { err ->
+                CrashReporter.recordNonFatal(application, "ViewModel.RoomInit", err)
+                _uiState.update { it.copy(lastCrashReport = CrashReporter.getLastCrash(application)) }
+            }.getOrNull() ?: return@launch
+
+            toolRepository = repo
+            runCatching { repo.migrateIfEmpty(loadedTools) }
+            repo.allTools
+                .catch { err ->
+                    CrashReporter.recordNonFatal(application, "ViewModel.RoomFlow", err)
+                }
+                .collect { dbTools ->
+                    _uiState.update { it.copy(customTools = dbTools) }
+                }
         }
-        voiceController.updateSettings(loadedSettings, deviceTools.hasRecordAudioPermission())
+        runCatching {
+            voiceController.updateSettings(loadedSettings, deviceTools.hasRecordAudioPermission())
+        }
         observeRuntimeBridge()
         startTickerLoop()
     }
@@ -347,7 +375,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 wakeWordEnabled = false,
             )
             updateSettings(nextSettings)
-            JarvisBackgroundService.start(app)
+            val started = JarvisBackgroundService.start(app)
+            if (!started) {
+                updateSettings(nextSettings.copy(backgroundListeningEnabled = false))
+                _uiState.update {
+                    it.copy(
+                        bannerMessage = "Could not start background listening on this device.",
+                        lastCrashReport = CrashReporter.getLastCrash(app),
+                    )
+                }
+            }
         }
     }
 
@@ -1042,7 +1079,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             .filterNot { it.name.equals(savedTool.name, ignoreCase = true) } + savedTool
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { storage.saveCustomTools(updatedTools) }
-            runCatching { toolRepository.saveTool(savedTool) }
+            runCatching { toolRepository?.saveTool(savedTool) }
         }
 
         val testRun = SafeScriptSandbox.execute(savedTool.code, proposed.sampleInputJson)
@@ -1149,7 +1186,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { storage.saveCustomTools(updated) }
-            runCatching { toolRepository.setEnabled(toolId, nextEnabled) }
+            runCatching { toolRepository?.setEnabled(toolId, nextEnabled) }
         }
         _uiState.update { it.copy(customTools = updated) }
     }
@@ -1158,7 +1195,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         val updated = _uiState.value.customTools.filterNot { it.id == toolId }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { storage.saveCustomTools(updated) }
-            runCatching { toolRepository.delete(toolId) }
+            runCatching { toolRepository?.delete(toolId) }
         }
         _uiState.update { it.copy(customTools = updated) }
     }

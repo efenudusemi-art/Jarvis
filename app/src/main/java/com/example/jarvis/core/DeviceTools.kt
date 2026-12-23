@@ -43,25 +43,28 @@ class DeviceTools(private val context: Context) {
     }
 
     private fun ensureAlertChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val ch = NotificationChannel(
-                ALERT_CHANNEL,
-                context.getString(R.string.notification_channel_name),
-                NotificationManager.IMPORTANCE_HIGH,
-            )
-            ch.description = context.getString(R.string.notification_channel_desc)
-            ch.enableVibration(true)
-            notifMgr?.createNotificationChannel(ch)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val ch = NotificationChannel(
+                    ALERT_CHANNEL,
+                    context.getString(R.string.notification_channel_name),
+                    NotificationManager.IMPORTANCE_HIGH,
+                )
+                ch.description = context.getString(R.string.notification_channel_desc)
+                ch.enableVibration(true)
+                notifMgr?.createNotificationChannel(ch)
+            }
         }
     }
 
-    fun hasRecordAudioPermission(): Boolean =
+    fun hasRecordAudioPermission(): Boolean = runCatching {
         ContextCompat.checkSelfPermission(
             context,
             android.Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
+    }.getOrDefault(false)
 
-    fun hasNotificationPermission(): Boolean =
+    fun hasNotificationPermission(): Boolean = runCatching {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(
                 context,
@@ -70,48 +73,51 @@ class DeviceTools(private val context: Context) {
         } else {
             true
         }
+    }.getOrDefault(false)
 
-    fun hasCallPhonePermission(): Boolean =
+    fun hasCallPhonePermission(): Boolean = runCatching {
         ContextCompat.checkSelfPermission(
             context,
             android.Manifest.permission.CALL_PHONE
         ) == PackageManager.PERMISSION_GRANTED
+    }.getOrDefault(false)
 
-    fun hasSendSmsPermission(): Boolean =
+    fun hasSendSmsPermission(): Boolean = runCatching {
         ContextCompat.checkSelfPermission(
             context,
             android.Manifest.permission.SEND_SMS
         ) == PackageManager.PERMISSION_GRANTED
+    }.getOrDefault(false)
 
     fun openAccessibilitySettings() {
         startExternal(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
     }
 
-    fun isAccessibilityEnabled(): Boolean {
+    fun isAccessibilityEnabled(): Boolean = runCatching {
         if (JarvisAccessibilityService.isConnected()) return true
         val enabled = Settings.Secure.getString(
             context.contentResolver,
             Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
         ).orEmpty()
-        return enabled.contains(context.packageName) && enabled.contains("JarvisAccessibilityService")
-    }
+        enabled.contains(context.packageName) && enabled.contains("JarvisAccessibilityService")
+    }.getOrDefault(false)
 
-    fun isNotificationListenerEnabled(): Boolean {
+    fun isNotificationListenerEnabled(): Boolean = runCatching {
         val enabled = Settings.Secure.getString(
             context.contentResolver,
             "enabled_notification_listeners"
         ).orEmpty()
-        return enabled.contains(context.packageName) && enabled.contains("JarvisNotificationListenerService")
-    }
+        enabled.contains(context.packageName) && enabled.contains("JarvisNotificationListenerService")
+    }.getOrDefault(false)
 
     fun openNotificationListenerSettings() {
         startExternal(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
     }
 
-    fun isIgnoringBatteryOptimizations(): Boolean {
+    fun isIgnoringBatteryOptimizations(): Boolean = runCatching {
         val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
-        return pm.isIgnoringBatteryOptimizations(context.packageName)
-    }
+        pm.isIgnoringBatteryOptimizations(context.packageName)
+    }.getOrDefault(false)
 
     fun requestBatteryOptimizationExemption() {
         val intent = Intent(
@@ -122,7 +128,9 @@ class DeviceTools(private val context: Context) {
             .onFailure { startExternal(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
     }
 
-    fun canDrawOverlays(): Boolean = Settings.canDrawOverlays(context)
+    fun canDrawOverlays(): Boolean = runCatching {
+        Settings.canDrawOverlays(context)
+    }.getOrDefault(false)
 
     fun openOverlaySettings() {
         startExternal(
@@ -180,7 +188,7 @@ class DeviceTools(private val context: Context) {
         "Haptic pattern '$pattern' triggered."
     }
 
-    fun getBatteryStatus(): BatteryTelemetry {
+    fun getBatteryStatus(): BatteryTelemetry = runCatching {
         val sticky = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
             ?: return BatteryTelemetry()
         val level = sticky.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
@@ -202,8 +210,8 @@ class DeviceTools(private val context: Context) {
             else -> "Battery"
         }
         val tempC = sticky.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10f
-        return BatteryTelemetry(pct, charging, tempC, label, source)
-    }
+        BatteryTelemetry(pct, charging, tempC, label, source)
+    }.getOrDefault(BatteryTelemetry())
 
     fun getCurrentTime(): String =
         SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
@@ -399,15 +407,17 @@ class DeviceTools(private val context: Context) {
     }
 
     fun postNotification(title: String, body: String, id: Int) {
-        if (!hasNotificationPermission()) return
-        val note = NotificationCompat.Builder(context, ALERT_CHANNEL)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setContentTitle(title)
-            .setContentText(body)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setAutoCancel(true)
-            .build()
-        notifMgr?.notify(id, note)
+        runCatching {
+            if (!hasNotificationPermission()) return
+            val note = NotificationCompat.Builder(context, ALERT_CHANNEL)
+                .setSmallIcon(R.drawable.ic_stat_jarvis)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .build()
+            notifMgr?.notify(id, note)
+        }
     }
 
     private companion object {

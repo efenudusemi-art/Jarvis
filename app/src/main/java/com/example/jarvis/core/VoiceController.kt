@@ -157,38 +157,42 @@ class VoiceController(
         awaitCommandAfterWake = followUpListen
         mainHandler.removeCallbacks(restartRunnable)
         stopRecognizerSafely()
-        tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, UUID.randomUUID().toString())
+        runCatching {
+            tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, UUID.randomUUID().toString())
+        }
     }
 
     fun stopSpeaking() {
         awaitCommandAfterWake = false
-        tts?.stop()
+        runCatching { tts?.stop() }
         isSpeaking = false
         onSpeakingStateChanged(false)
         scheduleWakeRestartIfNeeded(300L)
     }
 
     private fun applyVoicePreferences() {
-        val engine = tts ?: return
-        val desiredLocale = if (currentSettings.preferBritishVoice) Locale.UK else Locale.US
-        val result = engine.setLanguage(desiredLocale)
-        if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
-            engine.setLanguage(Locale.getDefault())
-        }
-        if (currentSettings.preferBritishVoice) {
-            val ukMale = runCatching {
-                engine.voices?.firstOrNull { voice ->
-                    voice.locale.language == "en" &&
-                        voice.locale.country == "GB" &&
-                        (voice.name.contains("male", true) || voice.name.contains("gbd", true) || voice.name.contains("rjs", true))
-                } ?: engine.voices?.firstOrNull { it.locale.language == "en" && it.locale.country == "GB" }
-            }.getOrNull()
-            if (ukMale != null) {
-                engine.voice = ukMale
+        runCatching {
+            val engine = tts ?: return
+            val desiredLocale = if (currentSettings.preferBritishVoice) Locale.UK else Locale.US
+            val result = engine.setLanguage(desiredLocale)
+            if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
+                engine.setLanguage(Locale.getDefault())
             }
+            if (currentSettings.preferBritishVoice) {
+                val ukMale = runCatching {
+                    engine.voices?.firstOrNull { voice ->
+                        voice.locale.language == "en" &&
+                            voice.locale.country == "GB" &&
+                            (voice.name.contains("male", true) || voice.name.contains("gbd", true) || voice.name.contains("rjs", true))
+                    } ?: engine.voices?.firstOrNull { it.locale.language == "en" && it.locale.country == "GB" }
+                }.getOrNull()
+                if (ukMale != null) {
+                    engine.voice = ukMale
+                }
+            }
+            engine.setSpeechRate(currentSettings.speechRate.coerceIn(0.6f, 1.8f))
+            engine.setPitch(currentSettings.speechPitch.coerceIn(0.6f, 1.5f))
         }
-        engine.setSpeechRate(currentSettings.speechRate.coerceIn(0.6f, 1.8f))
-        engine.setPitch(currentSettings.speechPitch.coerceIn(0.6f, 1.5f))
     }
 
     private fun shouldListenInBackground(): Boolean =
@@ -213,7 +217,8 @@ class VoiceController(
 
     private fun startInternalRecognizer() {
         mainHandler.post {
-            if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+            val available = runCatching { SpeechRecognizer.isRecognitionAvailable(context) }.getOrDefault(false)
+            if (!available) {
                 pushToTalkActive = false
                 onListeningStateChanged(false, false)
                 onError("Speech recognition service is unavailable on this device. Please use text input.")

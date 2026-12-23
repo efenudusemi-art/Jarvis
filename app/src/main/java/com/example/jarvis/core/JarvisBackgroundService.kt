@@ -39,12 +39,12 @@ class JarvisBackgroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    private lateinit var storage: JarvisStorage
-    private lateinit var secureKeys: SecureKeyStore
-    private lateinit var toolRepository: CustomToolRepository
-    private lateinit var deviceTools: DeviceTools
-    private val aiEngine = JarvisAiEngine()
-    private val restClient = GeminiRestClient()
+    private var storage: JarvisStorage? = null
+    private var secureKeys: SecureKeyStore? = null
+    private var toolRepository: CustomToolRepository? = null
+    private var deviceTools: DeviceTools? = null
+    private val aiEngine by lazy { JarvisAiEngine() }
+    private val restClient by lazy { GeminiRestClient() }
 
     private var recognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
@@ -63,10 +63,12 @@ class JarvisBackgroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         CrashReporter.install(this)
-        storage = JarvisStorage(this)
-        secureKeys = SecureKeyStore(this)
-        toolRepository = CustomToolRepository(JarvisDatabase.getInstance(this).customToolDao())
-        deviceTools = DeviceTools(this)
+        storage = runCatching { JarvisStorage(this) }.getOrNull()
+        secureKeys = runCatching { SecureKeyStore(this) }.getOrNull()
+        toolRepository = runCatching {
+            CustomToolRepository(JarvisDatabase.getInstance(this).customToolDao())
+        }.onFailure { CrashReporter.recordNonFatal(this, "BgService.Room", it) }.getOrNull()
+        deviceTools = runCatching { DeviceTools(this) }.getOrNull()
         createChannel()
         initTts()
     }
@@ -77,45 +79,57 @@ class JarvisBackgroundService : Service() {
             return START_NOT_STICKY
         }
 
-        if (!deviceTools.hasRecordAudioPermission()) {
+        val tools = deviceTools
+        if (tools == null || !tools.hasRecordAudioPermission()) {
             Log.w(TAG, "Cannot start background listening without RECORD_AUDIO permission.")
+            JarvisRuntimeBridge.setBackgroundServiceRunning(false, "Microphone permission required")
             stopSelf()
             return START_NOT_STICKY
         }
 
-        val notification = buildNotification("Listening for \"Hey Jarvis\"…")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                } else {
-                    0
-                },
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        try {
+            val notification = buildNotification("Listening for \"Hey Jarvis\"…")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    } else {
+                        0
+                    },
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "startForeground failed; stopping cleanly to prevent crash", t)
+            CrashReporter.recordNonFatal(this, "BgService.startForeground", t)
+            JarvisRuntimeBridge.setBackgroundServiceRunning(false, "Open Jarvis to start listening")
+            stopSelf()
+            return START_NOT_STICKY
         }
 
         isStopping = false
         JarvisRuntimeBridge.setBackgroundServiceRunning(true, "Background standby · \"Hey Jarvis\"")
-        scheduleRestart(250L)
-        return START_STICKY
+        scheduleRestart(BASE_RESTART_DELAY_MS)
+        return START_NOT_STICKY
     }
 
     private fun createChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val ch = NotificationChannel(
-                BG_CHANNEL_ID,
-                getString(R.string.bg_channel_name),
-                NotificationManager.IMPORTANCE_LOW,
-            ).apply {
-                description = getString(R.string.bg_channel_desc)
-                setShowBadge(false)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val ch = NotificationChannel(
+                    BG_CHANNEL_ID,
+                    getString(R.string.bg_channel_name),
+                    NotificationManager.IMPORTANCE_LOW,
+                ).apply {
+                    description = getString(R.string.bg_channel_desc)
+                    setShowBadge(false)
+                }
+                (getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)
+                    ?.createNotificationChannel(ch)
             }
-            (getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)
-                ?.createNotificationChannel(ch)
         }
     }
 
@@ -136,7 +150,7 @@ class JarvisBackgroundService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         return NotificationCompat.Builder(this, BG_CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_stat_jarvis)
             .setContentTitle("J.A.R.V.I.S. Active")
             .setContentText(statusText)
             .setOngoing(true)
@@ -146,42 +160,48 @@ class JarvisBackgroundService : Service() {
     }
 
     private fun updateNotification(statusText: String) {
-        (getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)
-            ?.notify(NOTIFICATION_ID, buildNotification(statusText))
+        runCatching {
+            (getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)
+                ?.notify(NOTIFICATION_ID, buildNotification(statusText))
+        }
         JarvisRuntimeBridge.updateBackgroundStatus(statusText)
     }
 
     private fun initTts() {
-        tts = TextToSpeech(this) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                ttsReady = true
-                val settings = storage.loadSettings()
-                tts?.language = if (settings.preferBritishVoice) Locale.UK else Locale.US
-                tts?.setSpeechRate(settings.speechRate)
-                tts?.setPitch(settings.speechPitch)
-                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(utteranceId: String?) {
-                        mainHandler.post {
-                            isSpeaking = true
-                            stopRecognizer()
-                        }
-                    }
+        runCatching {
+            tts = TextToSpeech(this) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    ttsReady = true
+                    runCatching {
+                        val settings = storage?.loadSettings()
+                        tts?.language = if (settings?.preferBritishVoice != false) Locale.UK else Locale.US
+                        tts?.setSpeechRate(settings?.speechRate ?: 1.02f)
+                        tts?.setPitch(settings?.speechPitch ?: 0.92f)
+                        tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                            override fun onStart(utteranceId: String?) {
+                                mainHandler.post {
+                                    isSpeaking = true
+                                    stopRecognizer()
+                                }
+                            }
 
-                    override fun onDone(utteranceId: String?) {
-                        mainHandler.post {
-                            isSpeaking = false
-                            scheduleRestart(300L)
-                        }
-                    }
+                            override fun onDone(utteranceId: String?) {
+                                mainHandler.post {
+                                    isSpeaking = false
+                                    scheduleRestart(BASE_RESTART_DELAY_MS)
+                                }
+                            }
 
-                    @Deprecated("Deprecated in Java")
-                    override fun onError(utteranceId: String?) {
-                        mainHandler.post {
-                            isSpeaking = false
-                            scheduleRestart(450L)
-                        }
+                            @Deprecated("Deprecated in Java")
+                            override fun onError(utteranceId: String?) {
+                                mainHandler.post {
+                                    isSpeaking = false
+                                    scheduleRestart(BASE_RESTART_DELAY_MS)
+                                }
+                            }
+                        })
                     }
-                })
+                }
             }
         }
     }
@@ -304,6 +324,7 @@ class JarvisBackgroundService : Service() {
     }
 
     private fun processCommand(command: String) {
+        val tools = deviceTools ?: return
         updateNotification("Processing: \"$command\"")
         serviceScope.launch {
             try {
@@ -312,36 +333,37 @@ class JarvisBackgroundService : Service() {
                 val decision = if (localDecision != null) {
                     localDecision
                 } else {
-                    val (roomTools, customKey, modelId, battery, noteCount) = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                        val tools = runCatching { toolRepository.getAllOnce() }.getOrDefault(emptyList())
-                            .ifEmpty { storage.loadCustomTools() }
-                        val key = secureKeys.getApiKey()
-                        val model = secureKeys.getModelId()
-                        val bat = deviceTools.getBatteryStatus()
-                        val count = storage.loadNotes().size
-                        BackgroundSnapshot(tools, key, model, bat, count)
+                    val snapshot = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                        val dbTools = runCatching { toolRepository?.getAllOnce() }.getOrNull().orEmpty()
+                            .ifEmpty { runCatching { storage?.loadCustomTools() }.getOrNull().orEmpty() }
+                        val key = runCatching { secureKeys?.getApiKey() }.getOrNull().orEmpty()
+                        val model = runCatching { secureKeys?.getModelId() }.getOrNull()
+                            ?: SecureKeyStore.DEFAULT_MODEL
+                        val bat = runCatching { tools.getBatteryStatus() }.getOrDefault(com.example.jarvis.data.BatteryTelemetry())
+                        val count = runCatching { storage?.loadNotes()?.size ?: 0 }.getOrDefault(0)
+                        BackgroundSnapshot(dbTools, key, model, bat, count)
                     }
-                    if (customKey.isNotBlank()) {
+                    if (snapshot.apiKey.isNotBlank()) {
                         restClient.askJarvis(
-                            apiKey = customKey,
-                            modelId = modelId,
+                            apiKey = snapshot.apiKey,
+                            modelId = snapshot.modelId,
                             userPrompt = command,
                             historyPairs = emptyList(),
-                            timeDateNow = deviceTools.getTimeAndDate(),
-                            battery = battery,
-                            torchOn = deviceTools.isTorchOn,
-                            noteCount = noteCount,
-                            customTools = roomTools,
+                            timeDateNow = tools.getTimeAndDate(),
+                            battery = snapshot.battery,
+                            torchOn = tools.isTorchOn,
+                            noteCount = snapshot.noteCount,
+                            customTools = snapshot.tools,
                         )
                     } else {
                         aiEngine.askJarvis(
                             userPrompt = command,
                             chatHistory = emptyList(),
-                            timeDateNow = deviceTools.getTimeAndDate(),
-                            battery = battery,
-                            torchOn = deviceTools.isTorchOn,
-                            noteCount = noteCount,
-                            customTools = roomTools,
+                            timeDateNow = tools.getTimeAndDate(),
+                            battery = snapshot.battery,
+                            torchOn = tools.isTorchOn,
+                            noteCount = snapshot.noteCount,
+                            customTools = snapshot.tools,
                         )
                     }
                 }
@@ -356,7 +378,7 @@ class JarvisBackgroundService : Service() {
                 )
                 updateNotification("Listening for \"Hey Jarvis\"…")
                 speak(outcome.first)
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 val err = "Sorry sir, ${e.localizedMessage ?: "command failed."}"
                 updateNotification("Listening for \"Hey Jarvis\"…")
                 speak(err)
@@ -373,6 +395,7 @@ class JarvisBackgroundService : Service() {
     )
 
     private fun executeBackgroundDecision(d: JarvisAiDecision, userExplicit: Boolean): Pair<String, String?> {
+        val deviceTools = this.deviceTools ?: return "Device tools unavailable." to "BG · ERROR"
         val acc = JarvisAccessibilityService.instance
         val screenResult: Result<String>? = when (d.action) {
             "screen_back" -> acc?.goBack() ?: noAccError()
@@ -503,8 +526,8 @@ class JarvisBackgroundService : Service() {
         mainHandler.removeCallbacksAndMessages(null)
         stopRecognizer()
         JarvisRuntimeBridge.setBackgroundServiceRunning(false, "Stopped")
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        runCatching { stopSelf() }
     }
 
     override fun onDestroy() {
@@ -531,17 +554,24 @@ class JarvisBackgroundService : Service() {
         private const val BASE_RESTART_DELAY_MS = 1_500L
         private const val MAX_BACKOFF_DELAY_MS = 15_000L
 
-        fun start(context: Context) {
+        fun start(context: Context): Boolean = try {
             val intent = Intent(context, JarvisBackgroundService::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
             } else {
                 context.startService(intent)
             }
+            true
+        } catch (t: Throwable) {
+            CrashReporter.recordNonFatal(context, "BgService.start", t)
+            JarvisRuntimeBridge.setBackgroundServiceRunning(false, "Could not start background service")
+            false
         }
 
         fun stop(context: Context) {
-            context.stopService(Intent(context, JarvisBackgroundService::class.java))
+            runCatching {
+                context.stopService(Intent(context, JarvisBackgroundService::class.java))
+            }
         }
     }
 }

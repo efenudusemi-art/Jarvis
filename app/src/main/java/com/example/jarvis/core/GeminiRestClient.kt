@@ -40,13 +40,24 @@ class GeminiRestClient {
         val resolvedModel = modelId.trim().ifBlank { "gemini-3.5-flash-lite" }
         val url = "https://generativelanguage.googleapis.com/v1beta/models/${resolvedModel}:generateContent?key=$apiKey"
         val contents = JSONArray()
-        historyPairs.takeLast(8).forEach { (role, text) ->
-            contents.put(
-                JSONObject().apply {
-                    put("role", role)
-                    put("parts", JSONArray().put(JSONObject().put("text", text)))
+        var expectUser = true
+        historyPairs.takeLast(12).forEach { (role, text) ->
+            val cleanRole = if (role == "model") "model" else "user"
+            if ((expectUser && cleanRole == "user") || (!expectUser && cleanRole == "model")) {
+                if (text.isNotBlank()) {
+                    contents.put(
+                        JSONObject().apply {
+                            put("role", cleanRole)
+                            put("parts", JSONArray().put(JSONObject().put("text", text)))
+                        }
+                    )
+                    expectUser = !expectUser
                 }
-            )
+            }
+        }
+        // Must end with model turn before appending the new user turn.
+        if (!expectUser && contents.length() > 0) {
+            contents.remove(contents.length() - 1)
         }
         val telemetry = """
             [LIVE TELEMETRY]

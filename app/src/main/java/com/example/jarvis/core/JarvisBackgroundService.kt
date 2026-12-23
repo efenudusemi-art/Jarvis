@@ -60,6 +60,12 @@ class JarvisBackgroundService : Service() {
         }
     }
 
+    private val recreateRunnable = Runnable {
+        if (!isStopping && !isSpeaking) {
+            createAndStartRecognizer()
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         CrashReporter.install(this)
@@ -160,6 +166,7 @@ class JarvisBackgroundService : Service() {
     }
 
     private fun updateNotification(statusText: String) {
+        if (isStopping) return
         runCatching {
             (getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)
                 ?.notify(NOTIFICATION_ID, buildNotification(statusText))
@@ -218,53 +225,79 @@ class JarvisBackgroundService : Service() {
             return
         }
         stopRecognizer()
-        tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, UUID.randomUUID().toString())
+        runCatching {
+            tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, UUID.randomUUID().toString())
+        }.onFailure {
+            scheduleRestart(BASE_RESTART_DELAY_MS)
+        }
     }
 
     private fun scheduleRestart(delayMs: Long) {
         mainHandler.removeCallbacks(restartRunnable)
-        if (!isStopping && !isSpeaking) {
+        if (!isStopping && !isSpeaking && consecutiveErrors < MAX_CONSECUTIVE_ERRORS) {
             mainHandler.postDelayed(restartRunnable, delayMs.coerceAtLeast(BASE_RESTART_DELAY_MS))
         }
     }
 
     private fun nextBackoffDelayMs(error: Int): Long {
-        consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(5)
+        consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(6)
         val base = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 2_500L else BASE_RESTART_DELAY_MS
         return (base * (1L shl (consecutiveErrors - 1))).coerceAtMost(MAX_BACKOFF_DELAY_MS)
     }
 
+    private fun isFatalError(error: Int): Boolean {
+        return error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ||
+            error == SpeechRecognizer.ERROR_AUDIO ||
+            error == 11 || error == 12 || error == 13
+    }
+
     private fun startListeningCycle() {
         if (isStopping || isSpeaking) return
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+        val available = runCatching { SpeechRecognizer.isRecognitionAvailable(this) }.getOrDefault(false)
+        if (!available) {
             updateNotification("Speech recognition unavailable")
             return
         }
+        mainHandler.removeCallbacks(recreateRunnable)
+        val hadExisting = recognizer != null
+        stopRecognizer()
+        if (hadExisting) {
+            mainHandler.postDelayed(recreateRunnable, 250L)
+        } else {
+            createAndStartRecognizer()
+        }
+    }
+
+    private fun createAndStartRecognizer() {
+        if (isStopping || isSpeaking) return
         try {
-            stopRecognizer()
-            recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
-                setRecognitionListener(listener)
-            }
+            val sr = SpeechRecognizer.createSpeechRecognizer(this)
+            sr.setRecognitionListener(listener)
+            recognizer = sr
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
-                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, !awaitFollowUpCommand)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
             }
-            recognizer?.startListening(intent)
-        } catch (_: Exception) {
-            scheduleRestart(nextBackoffDelayMs(SpeechRecognizer.ERROR_CLIENT))
+            sr.startListening(intent)
+        } catch (t: Throwable) {
+            CrashReporter.recordNonFatal(this, "BgService.startListening", t)
+            stopRecognizer()
+            consecutiveErrors = MAX_CONSECUTIVE_ERRORS
+            updateNotification("Mic error — open Jarvis to restart")
+            stopSelfCleanly()
         }
     }
 
     private fun stopRecognizer() {
-        runCatching {
-            recognizer?.stopListening()
-            recognizer?.cancel()
-            recognizer?.destroy()
-        }
+        val sr = recognizer
         recognizer = null
+        if (sr != null) {
+            runCatching { sr.stopListening() }
+            runCatching { sr.cancel() }
+            runCatching { sr.destroy() }
+        }
     }
 
     private val listener = object : RecognitionListener {
@@ -275,47 +308,67 @@ class JarvisBackgroundService : Service() {
         override fun onEndOfSpeech() {}
 
         override fun onError(error: Int) {
-            scheduleRestart(nextBackoffDelayMs(error))
+            runCatching {
+                if (isFatalError(error)) {
+                    consecutiveErrors = MAX_CONSECUTIVE_ERRORS
+                    updateNotification("Mic paused (error $error) — tap to open")
+                    stopSelfCleanly()
+                    return@runCatching
+                }
+                val delay = nextBackoffDelayMs(error)
+                if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+                    updateNotification("Paused after repeated errors — open Jarvis")
+                    stopSelfCleanly()
+                } else {
+                    scheduleRestart(delay)
+                }
+            }.onFailure {
+                CrashReporter.recordNonFatal(this@JarvisBackgroundService, "BgService.onError", it)
+            }
         }
 
         override fun onResults(results: Bundle?) {
-            consecutiveErrors = 0
-            val spoken = results
-                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                ?.firstOrNull()
-                ?.trim()
-                .orEmpty()
+            runCatching {
+                consecutiveErrors = 0
+                val spoken = results
+                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull()
+                    ?.trim()
+                    .orEmpty()
 
-            if (spoken.isEmpty()) {
-                scheduleRestart(BASE_RESTART_DELAY_MS)
-                return
-            }
+                if (spoken.isEmpty()) {
+                    scheduleRestart(BASE_RESTART_DELAY_MS)
+                    return@runCatching
+                }
 
-            if (awaitFollowUpCommand) {
-                awaitFollowUpCommand = false
-                processCommand(spoken)
-                return
-            }
+                if (awaitFollowUpCommand) {
+                    awaitFollowUpCommand = false
+                    processCommand(spoken)
+                    return@runCatching
+                }
 
-            val low = spoken.lowercase(Locale.ROOT)
-            val marker = when {
-                low.contains("hey jarvis") -> "hey jarvis"
-                low.startsWith("jarvis") -> "jarvis"
-                else -> null
-            }
-            if (marker == null) {
-                scheduleRestart(450L)
-                return
-            }
+                val low = spoken.lowercase(Locale.ROOT)
+                val marker = when {
+                    low.contains("hey jarvis") -> "hey jarvis"
+                    low.startsWith("jarvis") -> "jarvis"
+                    else -> null
+                }
+                if (marker == null) {
+                    scheduleRestart(BASE_RESTART_DELAY_MS)
+                    return@runCatching
+                }
 
-            val idx = low.indexOf(marker)
-            val command = spoken.substring(idx + marker.length)
-                .trimStart(',', ' ', '.', '!', ':')
-                .trim()
-            if (command.isEmpty()) {
-                speak("At your service, sir.", followUp = true)
-            } else {
-                processCommand(command)
+                val idx = low.indexOf(marker)
+                val command = spoken.substring(idx + marker.length)
+                    .trimStart(',', ' ', '.', '!', ':')
+                    .trim()
+                if (command.isEmpty()) {
+                    speak("At your service, sir.", followUp = true)
+                } else {
+                    processCommand(command)
+                }
+            }.onFailure {
+                CrashReporter.recordNonFatal(this@JarvisBackgroundService, "BgService.onResults", it)
             }
         }
 
@@ -553,6 +606,7 @@ class JarvisBackgroundService : Service() {
         private const val ACTION_STOP = "com.example.jarvis.ACTION_STOP_BG"
         private const val BASE_RESTART_DELAY_MS = 1_500L
         private const val MAX_BACKOFF_DELAY_MS = 15_000L
+        private const val MAX_CONSECUTIVE_ERRORS = 4
 
         fun start(context: Context): Boolean = try {
             val intent = Intent(context, JarvisBackgroundService::class.java)

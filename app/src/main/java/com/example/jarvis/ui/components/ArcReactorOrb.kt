@@ -89,7 +89,7 @@ fun ArcReactorOrb(
     }
 
     val interactionSource = remember { MutableInteractionSource() }
-    val rippleIndication = ripple(bounded = false, radius = orbSize / 2, color = accentColor)
+    val rippleIndication = ripple(bounded = false, radius = orbSize / 2, color = targetColor)
 
     Box(
         contentAlignment = Alignment.Center,

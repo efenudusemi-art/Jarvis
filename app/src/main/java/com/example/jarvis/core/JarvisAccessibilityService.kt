@@ -68,8 +68,8 @@ class JarvisAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun collectReadableText(node: AccessibilityNodeInfo?, out: MutableSet<String>, maxItems: Int) {
-        if (node == null || out.size >= maxItems) return
+    private fun collectReadableText(node: AccessibilityNodeInfo?, out: MutableSet<String>, maxItems: Int, depth: Int = 0) {
+        if (node == null || out.size >= maxItems || depth > MAX_TREE_DEPTH) return
         val label = sequenceOf(node.text?.toString(), node.contentDescription?.toString())
             .mapNotNull { it?.trim() }
             .firstOrNull { it.isNotEmpty() }
@@ -77,7 +77,7 @@ class JarvisAccessibilityService : AccessibilityService() {
             out.add(label)
         }
         for (i in 0 until node.childCount) {
-            collectReadableText(node.getChild(i), out, maxItems)
+            collectReadableText(runCatching { node.getChild(i) }.getOrNull(), out, maxItems, depth + 1)
         }
     }
 
@@ -100,14 +100,14 @@ class JarvisAccessibilityService : AccessibilityService() {
         "Tapped '$target'."
     }
 
-    private fun findNodeByText(node: AccessibilityNodeInfo?, query: String): AccessibilityNodeInfo? {
-        if (node == null) return null
+    private fun findNodeByText(node: AccessibilityNodeInfo?, query: String, depth: Int = 0): AccessibilityNodeInfo? {
+        if (node == null || depth > MAX_TREE_DEPTH) return null
         val text = node.text?.toString()?.trim()?.lowercase().orEmpty()
         val desc = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
         if (text == query || desc == query) return node
         if (text.contains(query) || desc.contains(query)) return node
         for (i in 0 until node.childCount) {
-            val found = findNodeByText(node.getChild(i), query)
+            val found = findNodeByText(runCatching { node.getChild(i) }.getOrNull(), query, depth + 1)
             if (found != null) return found
         }
         return null
@@ -131,11 +131,11 @@ class JarvisAccessibilityService : AccessibilityService() {
         if (forward) "Scrolled down." else "Scrolled up."
     }
 
-    private fun findScrollableNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
-        if (node == null) return null
+    private fun findScrollableNode(node: AccessibilityNodeInfo?, depth: Int = 0): AccessibilityNodeInfo? {
+        if (node == null || depth > MAX_TREE_DEPTH) return null
         if (node.isScrollable) return node
         for (i in 0 until node.childCount) {
-            val found = findScrollableNode(node.getChild(i))
+            val found = findScrollableNode(runCatching { node.getChild(i) }.getOrNull(), depth + 1)
             if (found != null) return found
         }
         return null
@@ -154,11 +154,11 @@ class JarvisAccessibilityService : AccessibilityService() {
         "Entered text: \"$text\""
     }
 
-    private fun findEditableNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
-        if (node == null) return null
+    private fun findEditableNode(node: AccessibilityNodeInfo?, depth: Int = 0): AccessibilityNodeInfo? {
+        if (node == null || depth > MAX_TREE_DEPTH) return null
         if (node.isEditable) return node
         for (i in 0 until node.childCount) {
-            val found = findEditableNode(node.getChild(i))
+            val found = findEditableNode(runCatching { node.getChild(i) }.getOrNull(), depth + 1)
             if (found != null) return found
         }
         return null
@@ -201,6 +201,8 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        private const val MAX_TREE_DEPTH = 40
+
         @Volatile
         var instance: JarvisAccessibilityService? = null
             private set

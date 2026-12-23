@@ -238,7 +238,8 @@ class JarvisAiEngine {
         """.trimIndent()
 
         val rawJson = runFast { model ->
-            val chat = model.startChat(history = chatHistory.takeLast(8))
+            val sanitizedHistory = sanitizeChatHistory(chatHistory.takeLast(8))
+            val chat = model.startChat(history = sanitizedHistory)
             val response = chat.sendMessage(enrichedPrompt)
             response.text.orEmpty()
         }
@@ -247,6 +248,22 @@ class JarvisAiEngine {
             throw IllegalStateException("Model returned an empty response.")
         }
         return parseDecision(rawJson)
+    }
+
+    private fun sanitizeChatHistory(raw: List<Content>): List<Content> {
+        val result = mutableListOf<Content>()
+        for (item in raw) {
+            val role = item.role ?: continue
+            if (result.isEmpty()) {
+                if (role == "user") result.add(item)
+            } else if (result.last().role != role) {
+                result.add(item)
+            }
+        }
+        while (result.isNotEmpty() && result.last().role != "model") {
+            result.removeAt(result.lastIndex)
+        }
+        return result
     }
 
     suspend fun askNextScreenAction(

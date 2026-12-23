@@ -60,6 +60,7 @@ fun SettingsScreen(
     initialApiKey: String,
     onSaveApiCredentials: (apiKey: String, modelId: String) -> Unit,
     onUpdateSettings: (JarvisSettings) -> Unit,
+    onToggleWakeWord: () -> Unit,
     onToggleBackgroundListening: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onOpenNotificationListenerSettings: () -> Unit,
@@ -168,7 +169,7 @@ fun SettingsScreen(
                     subtitle = "Continuously listens while Jarvis is open (auto-pauses when Background Service is active).",
                     checked = s.wakeWordEnabled,
                     testTag = "setting_wake_word_switch",
-                    onCheckedChange = { onUpdateSettings(s.copy(wakeWordEnabled = it)) },
+                    onCheckedChange = { onToggleWakeWord() },
                 )
                 ToggleRow(
                     title = "Auto-Speak Replies",

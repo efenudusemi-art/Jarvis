@@ -42,6 +42,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -110,7 +111,9 @@ private fun JarvisAppRoot(viewModel: JarvisViewModel = viewModel()) {
         permissionsLauncher.launch(perms)
     }
 
-    DisposableEffect(lifecycleOwner) {
+    val context = LocalContext.current
+    DisposableEffect(lifecycleOwner, context) {
+        viewModel.attachActivityContext(context)
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> viewModel.onLifecycleForeground(true)
@@ -119,7 +122,10 @@ private fun JarvisAppRoot(viewModel: JarvisViewModel = viewModel()) {
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            viewModel.attachActivityContext(null)
+        }
     }
 
     LaunchedEffect(state.bannerMessage) {
@@ -295,7 +301,14 @@ private fun JarvisTabContent(
             state = state,
             initialApiKey = viewModel.getStoredApiKey(),
             onSaveApiCredentials = viewModel::saveApiCredentials,
-            onUpdateSettings = viewModel::updateSettings,
+            onUpdateSettings = { viewModel.updateSettings(it) },
+            onToggleWakeWord = {
+                if (!state.hasMicPermission) {
+                    onRequestPermissions()
+                } else {
+                    viewModel.toggleWakeWord()
+                }
+            },
             onToggleBackgroundListening = viewModel::toggleBackgroundListening,
             onOpenAccessibilitySettings = viewModel::openAccessibilitySettings,
             onOpenNotificationListenerSettings = viewModel::openNotificationListenerSettings,

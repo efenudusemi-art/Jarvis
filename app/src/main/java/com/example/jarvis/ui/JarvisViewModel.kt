@@ -1,6 +1,7 @@
 package com.example.jarvis.ui
 
 import android.app.Application
+import android.content.Context
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -141,7 +142,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     )
 
     init {
-        val loadedSettings = runCatching { storage.loadSettings() }.getOrDefault(JarvisSettings())
+        val rawSettings = runCatching { storage.loadSettings() }.getOrDefault(JarvisSettings())
+        // Never auto-activate the microphone on cold app entry; user taps Mic or toggles Wake Word explicitly.
+        val loadedSettings = rawSettings.copy(wakeWordEnabled = false)
+        if (rawSettings.wakeWordEnabled) {
+            viewModelScope.launch(Dispatchers.IO) { runCatching { storage.saveSettings(loadedSettings) } }
+        }
         val loadedNotes = runCatching { storage.loadNotes() }.getOrDefault(emptyList())
         val loadedTools = runCatching { storage.loadCustomTools() }.getOrDefault(emptyList())
         val loadedReminders = runCatching { storage.loadReminders() }.getOrDefault(emptyList())
@@ -155,16 +161,17 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 )
             )
         }
-        loadedMessages.takeLast(10).forEach { msg ->
-            runCatching {
-                if (msg.role == ChatRole.USER) {
-                    geminiHistory.add(content("user") { text(msg.text) })
-                    restHistory.add("user" to msg.text)
-                }
-                if (msg.role == ChatRole.JARVIS) {
-                    geminiHistory.add(content("model") { text(msg.text) })
-                    restHistory.add("model" to msg.text)
-                }
+        // Only seed strictly alternating user -> model history so Gemini never rejects an opening model turn.
+        var expectUser = true
+        loadedMessages.takeLast(12).forEach { msg ->
+            if (expectUser && msg.role == ChatRole.USER) {
+                runCatching { geminiHistory.add(content("user") { text(msg.text) }) }
+                restHistory.add("user" to msg.text)
+                expectUser = false
+            } else if (!expectUser && msg.role == ChatRole.JARVIS && !msg.isError) {
+                runCatching { geminiHistory.add(content("model") { text(msg.text) }) }
+                restHistory.add("model" to msg.text)
+                expectUser = true
             }
         }
 
@@ -186,6 +193,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 isIgnoringBatteryOptimizations = deviceTools.isIgnoringBatteryOptimizations(),
                 canDrawOverlays = deviceTools.canDrawOverlays(),
                 hasFlashlightHardware = deviceTools.hasFlashlight(),
+                isBackgroundServiceRunning = JarvisRuntimeBridge.backgroundServiceRunning.value,
                 lastCrashReport = CrashReporter.getLastCrash(application),
             )
         }
@@ -214,10 +222,14 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 }
         }
         runCatching {
-            voiceController.updateSettings(loadedSettings, deviceTools.hasRecordAudioPermission())
+            voiceController.updateSettings(loadedSettings, deviceTools.hasRecordAudioPermission(), allowAutoStart = false)
         }
         observeRuntimeBridge()
         startTickerLoop()
+    }
+
+    fun attachActivityContext(activity: Context?) {
+        runCatching { voiceController.attachActivityContext(activity) }
     }
 
     private fun observeRuntimeBridge() {
@@ -369,7 +381,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update { it.copy(bannerMessage = "Grant Microphone permission first for background listening.") }
                 return
             }
-            // Pause in-app continuous wake loop so foreground service exclusively holds the recognizer.
+            // Pause in-app continuous wake loop BEFORE starting foreground service so they never collide on the mic.
+            voiceController.pauseAllListening()
             val nextSettings = _uiState.value.settings.copy(
                 backgroundListeningEnabled = true,
                 wakeWordEnabled = false,
@@ -487,44 +500,71 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(systemsSubTab = subTab) }
     }
 
-    fun updateSettings(newSettings: JarvisSettings) {
+    fun updateSettings(newSettings: JarvisSettings, allowMicAutoStart: Boolean = false) {
         viewModelScope.launch(Dispatchers.IO) { runCatching { storage.saveSettings(newSettings) } }
         _uiState.update { it.copy(settings = newSettings) }
-        voiceController.updateSettings(newSettings, deviceTools.hasRecordAudioPermission())
+        runCatching {
+            voiceController.updateSettings(
+                newSettings,
+                deviceTools.hasRecordAudioPermission(),
+                allowAutoStart = allowMicAutoStart,
+            )
+        }
     }
 
     fun onLifecycleForeground(foreground: Boolean) {
-        val mic = deviceTools.hasRecordAudioPermission()
-        _uiState.update {
-            it.copy(
-                hasMicPermission = mic,
-                hasNotificationPermission = deviceTools.hasNotificationPermission(),
-                hasCallPermission = deviceTools.hasCallPhonePermission(),
-                hasSmsPermission = deviceTools.hasSendSmsPermission(),
-                isAccessibilityEnabled = deviceTools.isAccessibilityEnabled(),
-                isNotificationListenerEnabled = deviceTools.isNotificationListenerEnabled(),
-                isIgnoringBatteryOptimizations = deviceTools.isIgnoringBatteryOptimizations(),
-                canDrawOverlays = deviceTools.canDrawOverlays(),
-            )
-        }
-        if (foreground && _uiState.value.isBackgroundServiceRunning) {
-            voiceController.onForegroundChanged(false, mic)
-        } else {
-            voiceController.onForegroundChanged(foreground, mic)
+        runCatching {
+            val mic = deviceTools.hasRecordAudioPermission()
+            val bgRunning = JarvisRuntimeBridge.backgroundServiceRunning.value || _uiState.value.isBackgroundServiceRunning
+            _uiState.update {
+                it.copy(
+                    hasMicPermission = mic,
+                    hasNotificationPermission = deviceTools.hasNotificationPermission(),
+                    hasCallPermission = deviceTools.hasCallPhonePermission(),
+                    hasSmsPermission = deviceTools.hasSendSmsPermission(),
+                    isAccessibilityEnabled = deviceTools.isAccessibilityEnabled(),
+                    isNotificationListenerEnabled = deviceTools.isNotificationListenerEnabled(),
+                    isIgnoringBatteryOptimizations = deviceTools.isIgnoringBatteryOptimizations(),
+                    canDrawOverlays = deviceTools.canDrawOverlays(),
+                    isBackgroundServiceRunning = bgRunning,
+                    lastCrashReport = CrashReporter.getLastCrash(getApplication()),
+                )
+            }
+            if (foreground && bgRunning) {
+                voiceController.onForegroundChanged(false, mic)
+            } else {
+                voiceController.onForegroundChanged(foreground, mic)
+            }
         }
     }
 
     fun toggleMic() {
-        voiceController.togglePushToTalk(deviceTools.hasRecordAudioPermission())
+        if (_uiState.value.isBackgroundServiceRunning || JarvisRuntimeBridge.backgroundServiceRunning.value) {
+            JarvisBackgroundService.stop(getApplication())
+            updateSettings(_uiState.value.settings.copy(backgroundListeningEnabled = false))
+        }
+        runCatching {
+            voiceController.togglePushToTalk(deviceTools.hasRecordAudioPermission())
+        }
     }
 
     fun toggleWakeWord() {
         val current = _uiState.value.settings
-        if (!current.wakeWordEnabled && !deviceTools.hasRecordAudioPermission()) {
+        val enabling = !current.wakeWordEnabled
+        if (enabling && !deviceTools.hasRecordAudioPermission()) {
             _uiState.update { it.copy(bannerMessage = "Grant microphone permission first to enable wake word standby.") }
             return
         }
-        updateSettings(current.copy(wakeWordEnabled = !current.wakeWordEnabled))
+        if (enabling && (_uiState.value.isBackgroundServiceRunning || JarvisRuntimeBridge.backgroundServiceRunning.value)) {
+            JarvisBackgroundService.stop(getApplication())
+        }
+        updateSettings(
+            current.copy(
+                wakeWordEnabled = enabling,
+                backgroundListeningEnabled = if (enabling) false else current.backgroundListeningEnabled,
+            ),
+            allowMicAutoStart = enabling,
+        )
     }
 
     fun stopSpeaking() = voiceController.stopSpeaking()
@@ -601,8 +641,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                         )
                     }
                 }
-                geminiHistory.add(content("user") { text(prompt) })
-                geminiHistory.add(content("model") { text(decision.reply) })
+                runCatching { geminiHistory.add(content("user") { text(prompt) }) }
+                runCatching { geminiHistory.add(content("model") { text(decision.reply) }) }
                 restHistory.add("user" to prompt)
                 restHistory.add("model" to decision.reply)
                 runCatching { handleAiDecision(decision) }
@@ -611,7 +651,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 showAiError("Request timed out after 15 seconds. Please check your internet connection.")
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 showAiError(e.localizedMessage ?: "Unable to reach Jarvis AI. Check your API key or internet connection.")
             } finally {
                 _uiState.update { it.copy(isBusy = false) }
@@ -934,6 +974,13 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 }
             } catch (_: CancellationException) {
                 appendMessage(ChatRole.SYSTEM, "Screen automation stopped by user.", toolBadge = "SCREEN LOOP · STOPPED")
+            } catch (e: Throwable) {
+                appendMessage(
+                    ChatRole.JARVIS,
+                    "Screen automation error, sir: ${e.localizedMessage ?: "stopped safely."}",
+                    toolBadge = "SCREEN LOOP · ERROR",
+                    isError = true,
+                )
             } finally {
                 _uiState.update { it.copy(isScreenAutomationRunning = false) }
             }
@@ -1124,14 +1171,14 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         val trimmed = content.trim()
         if (trimmed.isEmpty()) return
         val updated = listOf(JarvisNote(UUID.randomUUID().toString(), trimmed)) + _uiState.value.notes
-        storage.saveNotes(updated)
         _uiState.update { it.copy(notes = updated) }
+        viewModelScope.launch(Dispatchers.IO) { runCatching { storage.saveNotes(updated) } }
     }
 
     fun deleteNote(noteId: String) {
         val updated = _uiState.value.notes.filterNot { it.id == noteId }
-        storage.saveNotes(updated)
         _uiState.update { it.copy(notes = updated) }
+        viewModelScope.launch(Dispatchers.IO) { runCatching { storage.saveNotes(updated) } }
     }
 
     fun addTimer(label: String, seconds: Int) {
@@ -1168,14 +1215,14 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun addReminder(label: String, triggerAtMs: Long) {
         val reminder = JarvisReminder(UUID.randomUUID().toString(), label.trim().ifBlank { "Reminder" }, triggerAtMs)
         val updated = (listOf(reminder) + _uiState.value.reminders).sortedBy { it.triggerAtMs }
-        storage.saveReminders(updated)
         _uiState.update { it.copy(reminders = updated) }
+        viewModelScope.launch(Dispatchers.IO) { runCatching { storage.saveReminders(updated) } }
     }
 
     fun removeReminder(id: String) {
         val updated = _uiState.value.reminders.filterNot { it.id == id }
-        storage.saveReminders(updated)
         _uiState.update { it.copy(reminders = updated) }
+        viewModelScope.launch(Dispatchers.IO) { runCatching { storage.saveReminders(updated) } }
     }
 
     fun toggleCustomTool(toolId: String) {
@@ -1207,7 +1254,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun clearConversation() {
-        storage.clearChatHistory()
+        viewModelScope.launch(Dispatchers.IO) { runCatching { storage.clearChatHistory() } }
         geminiHistory.clear()
         restHistory.clear()
         val resetMsg = ChatMessage(
@@ -1250,7 +1297,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     override fun onCleared() {
-        voiceController.release()
+        runCatching { voiceController.release() }
         super.onCleared()
     }
 
